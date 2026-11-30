@@ -36,7 +36,7 @@
             <label for="q" class="text-sm font-medium">Cari</label>
             <div class="relative">
                 <i data-lucide="search" class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"></i>
-                <input id="q" name="q" class="form-input pl-9" value="{{ request('q') }}" placeholder="Cari nama, kode, atau barcode...">
+                <input id="q" name="q" type="text" class="form-input pl-9" value="{{ request('q') }}" placeholder="Cari nama, kode, atau barcode...">
             </div>
         </div>
         <div class="w-full space-y-1.5 sm:w-44">

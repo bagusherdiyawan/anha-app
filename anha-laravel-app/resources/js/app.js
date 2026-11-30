@@ -765,7 +765,7 @@ ready(() => {
 
         const debouncedAutoSearch = debounce(runAutoSearch, 400);
 
-        form.querySelectorAll('input[type="text"], input[type="search"]').forEach((input) => {
+        form.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"])').forEach((input) => {
             input.addEventListener("input", debouncedAutoSearch);
         });
 
