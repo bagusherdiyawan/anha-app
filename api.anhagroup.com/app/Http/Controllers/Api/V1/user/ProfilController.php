@@ -8,6 +8,7 @@ use App\Traits\ApiResponse;
 use Exception;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -18,8 +19,7 @@ class ProfilController extends Controller
 
     function index(Request $request)
     {
-        $id = $request->user()->id;
-        $user = User::find($id);
+        $user = $request->user();
         if (!$user) {
             return $this->errorResponse('Detail user gagal ditemukan', 404);
         }
@@ -37,8 +37,8 @@ class ProfilController extends Controller
             'photo_url' => $user->photo_url,
             'points' => (int) $user->points,
             'total_orders' => $totalOrders,
-            'is_active' => true,
-            'created_at' => $user->created_at->format('Y-m-d H:i:s')
+            'is_active' => (bool) $user->is_active,
+            'created_at' => $user->created_at?->format('Y-m-d H:i:s'),
         ]);
     }
 
@@ -49,8 +49,7 @@ class ProfilController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => 'sometimes|required|string|max:255',
             'phone' => ['sometimes', 'required', 'string', 'max:20', Rule::unique('users')->ignore($user->id)],
-            'address' => 'nullable|string',
-            'password' => 'nullable|string|min:6',
+            'address' => 'nullable|string|max:1000',
             'photo_url' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:5120',
             'photo' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:5120',
         ]);
@@ -65,15 +64,10 @@ class ProfilController extends Controller
             'address',
         ]);
 
-        // update password hanya jika dikirim
-        if ($request->filled('password')) {
-            $data['password'] = Hash::make($request->password);
-        }
-
-        // handle foto
-        $foto_root = $user->photo_url
-            ? substr($user->photo_url, strpos($user->photo_url, 'photos_url'))
-            : null;
+        // handle foto secara aman
+        $rawPhoto = (string) ($user->getRawOriginal('photo_url') ?? '');
+        $pos = strpos($rawPhoto, 'photos_url');
+        $foto_root = $pos !== false ? substr($rawPhoto, $pos) : ($rawPhoto !== '' ? $rawPhoto : null);
 
         $file = $request->file('photo_url') ?? $request->file('photo');
         if ($file) {
@@ -107,12 +101,14 @@ class ProfilController extends Controller
                 'photo_url' => $user->photo_url,
                 'points' => (int) $user->points,
                 'total_orders' => $totalOrders,
-                'is_active' => true,
-                'created_at' => $user->created_at->format('Y-m-d H:i:s')
+                'is_active' => (bool) $user->is_active,
+                'created_at' => $user->created_at?->format('Y-m-d H:i:s'),
             ], 'Profil berhasil diperbarui');
         } catch (Exception $e) {
+            Log::error('ProfilController::ctrl_update gagal', ['exception' => $e]);
+
             return $this->errorResponse(
-                'Terjadi kesalahan saat menghubungkan ke server: ' . $e->getMessage(),
+                'Terjadi kesalahan saat menghubungkan ke server',
                 500
             );
         }
@@ -133,10 +129,9 @@ class ProfilController extends Controller
 
         $data = [];
 
-        // handle foto
-        $foto_root = $user->photo_url
-            ? substr($user->photo_url, strpos($user->photo_url, 'photos_url'))
-            : null;
+        $rawPhoto = (string) ($user->getRawOriginal('photo_url') ?? '');
+        $pos = strpos($rawPhoto, 'photos_url');
+        $foto_root = $pos !== false ? substr($rawPhoto, $pos) : ($rawPhoto !== '' ? $rawPhoto : null);
 
         $file = $request->file('photo_url') ?? $request->file('photo');
         if ($file) {
@@ -166,8 +161,10 @@ class ProfilController extends Controller
                 'full_photo_url' => $user->photo_url ? (str_starts_with($user->photo_url, 'http') ? $user->photo_url : asset('storage/' . $user->photo_url)) : null,
             ], 'Foto profil berhasil diperbarui');
         } catch (Exception $e) {
+            Log::error('ProfilController::ctrl_update_foto gagal', ['exception' => $e]);
+
             return $this->errorResponse(
-                'Terjadi kesalahan saat menghubungkan ke server: ' . $e->getMessage(),
+                'Terjadi kesalahan saat menghubungkan ke server',
                 500
             );
         }
@@ -181,12 +178,18 @@ class ProfilController extends Controller
         ]);
 
         if ($validator->fails()) {
-            return $this->errorResponse('Format data tidak sesuai ' . $validator->errors(), 400);
+            return $this->errorResponse('Format data tidak sesuai: ' . $validator->errors()->first(), 400);
         }
 
         try {
-            $passwordup = $request->user()->update(['password' => Hash::make($request->password)]);
+            $user = $request->user();
+            $passwordup = $user->update(['password' => Hash::make($request->password)]);
             if ($passwordup) {
+                $currentTokenId = $user->currentAccessToken()?->id;
+                if ($currentTokenId) {
+                    $user->tokens()->where('id', '!=', $currentTokenId)->delete();
+                }
+
                 return response()->json([
                     'message' => 'Password berhasil diubah',
                 ], 200);
@@ -194,6 +197,8 @@ class ProfilController extends Controller
                 return $this->errorResponse('Password gagal diubah', 404);
             }
         } catch (Exception $e) {
+            Log::error('ProfilController::changePassword gagal', ['exception' => $e]);
+
             return $this->errorResponse('Terjadi kesalahan saat menghubungkan ke server', 500);
         }
     }

@@ -12,13 +12,26 @@ class PushNotificationController extends Controller
 
     public function index(Request $request)
     {
-        $query = PushNotification::query();
+        $query = PushNotification::select(
+            'id',
+            'user_id',
+            'category',
+            'title',
+            'body',
+            'data',
+            'image',
+            'action_url',
+            'is_read',
+            'read_at',
+            'created_at'
+        );
 
-        $search = $request->q ?? $request->search;
-        if ($search) {
-            $query->where(function ($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                  ->orWhere('body', 'like', "%{$search}%");
+        $search = trim((string) ($request->q ?? $request->search ?? ''));
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where(function ($q) use ($escaped) {
+                $q->where('title', 'like', "%{$escaped}%")
+                  ->orWhere('body', 'like', "%{$escaped}%");
             });
         }
 
@@ -26,24 +39,22 @@ class PushNotificationController extends Controller
             $query->where('user_id', $request->user_id);
         }
 
-        if ($request->filled('category')) {
+        if ($request->filled('category') && $request->category !== 'all') {
             $query->where('category', $request->category);
         }
 
-        if ($request->filled('is_read')) {
+        if ($request->filled('is_read') && $request->is_read !== 'all') {
             $query->where('is_read', $request->is_read);
         }
 
-        $perPage = $request->input('per_page', $request->input('limit', 10));
-        if ($perPage === 'all') {
-            $perPage = 1000;
-        }
+        $rawPerPage = $request->input('per_page', $request->input('limit', 10));
+        $perPage = $rawPerPage === 'all' ? 100 : min(max((int) $rawPerPage ?: 10, 1), 100);
 
-        $notifications = $query->latest('id')->paginate((int) $perPage);
+        $notifications = $query->latest('id')->paginate($perPage);
 
         return response()->json([
             'success' => true,
-            'data' => $notifications
+            'data' => $notifications,
         ]);
     }
 

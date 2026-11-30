@@ -16,36 +16,32 @@ class FeedbackAdminController extends Controller
      */
     public function index(Request $request)
     {
-        $query = Feedback::with('user')
+        $query = Feedback::select('id', 'user_id', 'category', 'content', 'photo_paths', 'status', 'created_at', 'updated_at')
+            ->with('user:id,name,email,phone')
             ->latest();
 
         // filter category
-        if ($request->filled('category')) {
-            $query->where(
-                'category',
-                $request->category
-            );
+        if ($request->filled('category') && $request->category !== 'all') {
+            $query->where('category', $request->category);
         }
 
         // filter status
-        if ($request->filled('status')) {
-            $query->where(
-                'status',
-                $request->status
-            );
+        if ($request->filled('status') && $request->status !== 'all') {
+            $query->where('status', $request->status);
         }
 
         // search
-        if ($request->filled('search')) {
-            $query->where(
-                'content',
-                'like',
-                '%' . $request->search . '%'
-            );
+        $search = trim((string) ($request->search ?? $request->q ?? ''));
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where('content', 'like', '%' . $escaped . '%');
         }
 
+        $rawPerPage = $request->input('per_page', $request->input('limit', 10));
+        $perPage = $rawPerPage === 'all' ? 100 : min(max((int) $rawPerPage ?: 10, 1), 100);
+
         $feedbacks = $query
-            ->paginate($request->per_page ?? 10)
+            ->paginate($perPage)
             ->appends($request->query());
 
         return FeedbackResource::collection($feedbacks);

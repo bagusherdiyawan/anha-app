@@ -92,10 +92,20 @@ class Reward extends Model
     public function resolvedImageUrl(): ?string
     {
         if ($this->barang_id) {
+            if ($this->relationLoaded('barang') && $this->barang && $this->barang->relationLoaded('fotos')) {
+                $firstFoto = $this->barang->fotos->first();
+                if ($firstFoto && $firstFoto->url_foto_barang) {
+                    $url = (string) $firstFoto->url_foto_barang;
+                    return str_starts_with($url, 'http') ? $url : url('storage/' . ltrim($url, '/'));
+                }
+
+                return null;
+            }
+
             $path = BarangFoto::where('id_barang', $this->barang_id)->value('url_foto_barang');
-            return $path ? url('storage/' . $path) : null;
+            return $path ? url('storage/' . ltrim((string) $path, '/')) : null;
         }
 
-        return $this->image ? url('storage/' . $this->image) : null;
+        return $this->image ? url('storage/' . ltrim((string) $this->image, '/')) : null;
     }
 }

@@ -36,7 +36,7 @@
         <div class="w-full space-y-1.5 sm:w-32">
             <label for="limit" class="text-sm font-medium">Limit</label>
             <select id="limit" name="limit" class="form-input">
-                @foreach (['20' => '20', '10' => '10', '50' => '50', 'all' => 'Semua'] as $value => $label)
+                @foreach (['20' => '20', '10' => '10', '50' => '50', '100' => '100'] as $value => $label)
                     <option value="{{ $value }}" @selected(request('limit', '20') === $value)>{{ $label }}</option>
                 @endforeach
             </select>

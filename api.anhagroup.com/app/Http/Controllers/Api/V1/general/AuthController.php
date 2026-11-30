@@ -8,15 +8,16 @@ use App\Models\DeviceToken;
 use App\Models\User;
 use App\Traits\ApiResponse;
 use Carbon\Carbon;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Validator;
-use Illuminate\Validation\ValidationException;
-use Laravel\Sanctum\HasApiTokens;
+use Throwable;
 
 class AuthController extends Controller
 {
@@ -25,8 +26,8 @@ class AuthController extends Controller
     public function login(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'login_code' => 'required',
-            // 'password' => 'required|string',
+            'login_code' => 'required|string|max:255',
+            'password' => 'nullable|string|max:255',
         ]);
 
         if ($validator->fails()) {
@@ -37,8 +38,9 @@ class AuthController extends Controller
             );
         }
 
+        $loginCode = trim((string) $request->input('login_code'));
         $ipKey = 'login-ip:' . $request->ip();
-        $codeKey = 'login-code:' . $request->login_code;
+        $codeKey = 'login-code:' . strtolower($loginCode);
 
         if (RateLimiter::tooManyAttempts($ipKey, 10) || RateLimiter::tooManyAttempts($codeKey, 5)) {
             $seconds = max(RateLimiter::availableIn($ipKey), RateLimiter::availableIn($codeKey));
@@ -50,66 +52,83 @@ class AuthController extends Controller
             );
         }
 
-        $user = User::where('email', $request->login_code)->first();
+        $user = User::select(
+            'id',
+            'role',
+            'name',
+            'email',
+            'phone',
+            'password',
+            'photo_url',
+            'is_active',
+            'email_verified_at',
+            'created_at'
+        )->where('email', $loginCode)->first();
 
-        // cek email & password
         if (!$user) {
             RateLimiter::hit($ipKey, 300);
             RateLimiter::hit($codeKey, 900);
 
             return $this->errorResponse(
-                'CODE salah.',
+                'Kredensial tidak valid.',
                 401,
-                [
-                    'identifier' =>
-                        'CODE salah'
-                ]
+                ['identifier' => 'Kredensial tidak valid']
+            );
+        }
+
+        // Admin WAJIB verifikasi password; user lain juga diverifikasi bila password dikirim
+        $providedPassword = (string) $request->input('password', '');
+        if ($user->role === 'admin') {
+            if ($providedPassword === '' || !Hash::check($providedPassword, (string) $user->password)) {
+                RateLimiter::hit($ipKey, 300);
+                RateLimiter::hit($codeKey, 900);
+
+                return $this->errorResponse(
+                    'Email atau password salah.',
+                    401,
+                    ['identifier' => 'Email atau password salah']
+                );
+            }
+        } elseif ($providedPassword !== '' && !Hash::check($providedPassword, (string) $user->password)) {
+            RateLimiter::hit($ipKey, 300);
+            RateLimiter::hit($codeKey, 900);
+
+            return $this->errorResponse(
+                'Kredensial tidak valid.',
+                401,
+                ['identifier' => 'Kredensial tidak valid']
             );
         }
 
         RateLimiter::clear($ipKey);
         RateLimiter::clear($codeKey);
 
-        Auth::login($user);
-
         /** Cek user aktif */
         if (!$user->is_active) {
-            Auth::logout();
-
             return $this->errorResponse(
                 'Akun Anda tidak aktif.',
                 403,
-                [
-                    'is_active' =>
-                        'Akun Anda telah dinonaktifkan'
-                ]
+                ['is_active' => 'Akun Anda telah dinonaktifkan']
             );
         }
 
-        /** Cek OTP / verifikasi email */
-        /** Selain admin wajib verifikasi OTP */
-        if (
-            $user->role !== 'admin' &&
-            empty($user->email_verified_at)
-        ) {
-            Auth::logout();
-
+        /** Cek OTP / verifikasi email — selain admin wajib verifikasi OTP */
+        if ($user->role !== 'admin' && empty($user->email_verified_at)) {
             return $this->errorResponse(
                 'Akun belum terverifikasi.',
                 403,
-                [
-                    'email_verified_at' =>
-                        'Silakan verifikasi OTP terlebih dahulu'
-                ]
+                ['email_verified_at' => 'Silakan verifikasi OTP terlebih dahulu']
             );
         }
 
-        // expired token 365 hari (1 tahun) agar sesi pengguna awet
-        $expiration = Carbon::now()->addDays(365);
+        // Masa berlaku token: admin 12 jam (lebih aman), pelanggan mobile 90 hari
+        $isAdmin = $user->role === 'admin';
+        $expiration = $isAdmin ? Carbon::now()->addHours(12) : Carbon::now()->addDays(90);
+        $abilities = $isAdmin ? ['admin'] : ['user'];
 
         $token = $user->createToken(
-            'auth_token',
-            ['*'],
+            $isAdmin ? 'admin_auth_token' : 'auth_token',
+            $abilities,
             $expiration
         )->plainTextToken;
 
@@ -120,93 +139,140 @@ class AuthController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'phone' => $user->phone,
-                'subscription_number' =>
-                    $user->subscription_number,
-                'company_name' =>
-                    $user->company_name,
-                'photo_url' =>
-                    $user->photo_url,
-                'points' =>
-                    $user->points ?? 0,
-                'is_active' =>
-                    (bool) $user->is_active,
-                'email_verified_at' =>
-                    $user->email_verified_at,
-                'created_at' => $user
-                    ->created_at
-                    ->format('Y-m-d H:i:s'),
+                'subscription_number' => $user->subscription_number,
+                'company_name' => $user->company_name,
+                'photo_url' => $user->photo_url,
+                'points' => $isAdmin ? 0 : ($user->points ?? 0),
+                'is_active' => (bool) $user->is_active,
+                'email_verified_at' => $user->email_verified_at,
+                'created_at' => $user->created_at?->format('Y-m-d H:i:s'),
             ],
             'token' => $token,
-            'token_type' => 'Bearer'
+            'token_type' => 'Bearer',
         ], 'Login berhasil.');
     }
 
     public function forgotPassword(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|exists:users,email'
+            'email' => 'required|email|max:255',
         ]);
 
-        $token = rand(100000, 999999);  // OTP 6 digit
+        $email = strtolower(trim((string) $request->email));
+        $ipKey = 'forgot-ip:' . $request->ip();
+        $emailKey = 'forgot-email:' . $email;
 
-        DB::table('password_reset_tokens')->updateOrInsert(
-            ['email' => $request->email],
-            [
-                'token' => Hash::make($token),
-                'created_at' => Carbon::now()
-            ]
-        );
+        if (RateLimiter::tooManyAttempts($ipKey, 5) || RateLimiter::tooManyAttempts($emailKey, 3)) {
+            $seconds = max(RateLimiter::availableIn($ipKey), RateLimiter::availableIn($emailKey));
 
-        Mail::to($request->email)->send(new ForgotPasswordMail($request->email, $token));
+            return $this->errorResponse(
+                "Terlalu banyak permintaan OTP. Coba lagi dalam {$seconds} detik.",
+                429
+            );
+        }
+
+        RateLimiter::hit($ipKey, 900);
+        RateLimiter::hit($emailKey, 900);
+
+        $user = User::select('id', 'email')->where('email', $email)->first();
+
+        // Hindari user enumeration: tetap balas sukses generik jika email tidak terdaftar
+        if ($user) {
+            $token = (string) random_int(100000, 999999);
+
+            DB::table('password_reset_tokens')->updateOrInsert(
+                ['email' => $user->email],
+                [
+                    'token' => Hash::make($token),
+                    'created_at' => Carbon::now(),
+                ]
+            );
+
+            try {
+                Mail::to($user->email)->send(new ForgotPasswordMail($user->email, $token));
+            } catch (Throwable $e) {
+                Log::error('Gagal mengirim email OTP forgotPassword', ['exception' => $e]);
+            }
+        }
 
         return $this->successResponse(
             null,
-            'OTP reset password telah dikirim'
+            'Jika email terdaftar, OTP reset password telah dikirim.'
         );
     }
 
     public function resetPassword(Request $request)
     {
         $request->validate([
-            'email' => 'required|email|exists:users,email',
-            'token' => 'required',
-            'password' => 'required|min:6|confirmed'
+            'email' => 'required|email|max:255',
+            'token' => 'required|string|size:6',
+            'password' => 'required|string|min:8|confirmed',
         ]);
 
-        $reset = DB::table('password_reset_tokens')
-            ->where('email', $request->email)
-            ->first();
+        $email = strtolower(trim((string) $request->email));
+        $ipKey = 'reset-ip:' . $request->ip();
+        $emailKey = 'reset-email:' . $email;
 
-        if (!$reset) {
+        if (RateLimiter::tooManyAttempts($ipKey, 10) || RateLimiter::tooManyAttempts($emailKey, 5)) {
+            $seconds = max(RateLimiter::availableIn($ipKey), RateLimiter::availableIn($emailKey));
+
             return $this->errorResponse(
-                'Token tidak valid',
-                400,
-                ['identifier' => 'Token tidak valid']
+                "Terlalu banyak percobaan reset password. Coba lagi dalam {$seconds} detik.",
+                429
             );
         }
 
-        // validasi OTP
-        if (!Hash::check($request->token, $reset->token)) {
+        $reset = DB::table('password_reset_tokens')
+            ->where('email', $email)
+            ->first();
+
+        if (!$reset || !$reset->created_at || Carbon::parse($reset->created_at)->addMinutes(15)->isPast()) {
+            RateLimiter::hit($ipKey, 900);
+            RateLimiter::hit($emailKey, 900);
+
+            if ($reset) {
+                DB::table('password_reset_tokens')->where('email', $email)->delete();
+            }
+
             return $this->errorResponse(
-                'OTP salah',
+                'OTP tidak valid atau sudah kedaluwarsa.',
+                400,
+                ['identifier' => 'OTP tidak valid atau sudah kedaluwarsa']
+            );
+        }
+
+        if (!Hash::check((string) $request->token, $reset->token)) {
+            RateLimiter::hit($ipKey, 900);
+            RateLimiter::hit($emailKey, 900);
+
+            return $this->errorResponse(
+                'OTP tidak valid atau sudah kedaluwarsa.',
                 400,
                 ['identifier' => 'OTP salah']
             );
         }
 
-        // update password
-        $user = User::where('email', $request->email)->first();
+        $user = User::where('email', $email)->first();
+        if (!$user) {
+            return $this->errorResponse(
+                'OTP tidak valid atau sudah kedaluwarsa.',
+                400
+            );
+        }
+
         $user->password = Hash::make($request->password);
         $user->save();
 
-        // hapus token
-        DB::table('password_reset_tokens')
-            ->where('email', $request->email)
-            ->delete();
+        // Cabut seluruh token lama agar sesi lama tidak bisa dipakai lagi
+        $user->tokens()->delete();
+
+        DB::table('password_reset_tokens')->where('email', $email)->delete();
+        RateLimiter::clear($ipKey);
+        RateLimiter::clear($emailKey);
 
         return $this->successResponse(
             null,
-            'Password berhasil direset'
+            'Password berhasil direset. Silakan login kembali.'
         );
     }
 
@@ -229,6 +295,12 @@ class AuthController extends Controller
 
         $user->password = Hash::make($request->new_password);
         $user->save();
+
+        // Cabut semua token perangkat lain
+        $currentTokenId = $user->currentAccessToken()?->id;
+        if ($currentTokenId) {
+            $user->tokens()->where('id', '!=', $currentTokenId)->delete();
+        }
 
         return $this->successResponse(
             null,

@@ -61,8 +61,26 @@ class LoyaltyController extends Controller
 
     public function rewards(Request $request): AnonymousResourceCollection
     {
-        $rewards = Reward::query()
-            ->with('barang')
+        $rewards = Reward::select(
+            'id',
+            'type',
+            'barang_id',
+            'name',
+            'description',
+            'image',
+            'points_required',
+            'stock',
+            'discount_value',
+            'discount_type',
+            'max_discount',
+            'is_active',
+            'starts_at',
+            'ends_at'
+        )
+            ->with([
+                'barang:id,nama_barang,deskripsi',
+                'barang.fotos:id,id_barang,url_foto_barang',
+            ])
             ->where('is_active', true)
             ->where(function ($q) {
                 $q->whereNull('starts_at')->orWhere('starts_at', '<=', now());

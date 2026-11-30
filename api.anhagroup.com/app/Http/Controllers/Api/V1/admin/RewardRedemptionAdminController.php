@@ -20,19 +20,35 @@ class RewardRedemptionAdminController extends Controller
     public function index(Request $request)
     {
         try {
-            $limit = $request->get('limit', 15);
-            $search = $request->get('search');
+            $limit = min(max((int) $request->get('limit', $request->get('per_page', 15)), 1), 100);
+            $search = trim((string) $request->get('search', $request->get('q', '')));
             $status = $request->get('status');
 
-            $query = RewardRedemption::with(['user', 'reward'])
+            $query = RewardRedemption::select(
+                'id',
+                'user_id',
+                'reward_id',
+                'points_spent',
+                'claim_code',
+                'status',
+                'confirmed_by',
+                'claimed_at',
+                'expires_at',
+                'created_at'
+            )
+                ->with([
+                    'user:id,name,email,phone',
+                    'reward:id,type,barang_id,name,image,points_required',
+                ])
                 ->orderBy('created_at', 'desc');
 
-            if ($search) {
-                $query->where(function($q) use ($search) {
-                    $q->where('claim_code', 'LIKE', "%{$search}%")
-                      ->orWhereHas('user', function($uq) use ($search) {
-                          $uq->where('name', 'LIKE', "%{$search}%")
-                             ->orWhere('email', 'LIKE', "%{$search}%");
+            if ($search !== '') {
+                $escaped = addcslashes($search, '%_\\');
+                $query->where(function ($q) use ($escaped) {
+                    $q->where('claim_code', 'LIKE', "%{$escaped}%")
+                      ->orWhereHas('user', function ($uq) use ($escaped) {
+                          $uq->where('name', 'LIKE', "%{$escaped}%")
+                             ->orWhere('email', 'LIKE', "%{$escaped}%");
                       });
                 });
             }
@@ -53,13 +69,13 @@ class RewardRedemptionAdminController extends Controller
 
             return response()->json([
                 'success' => true,
-                'data' => $redemptions
+                'data' => $redemptions,
             ]);
         } catch (\Exception $e) {
             Log::error('RewardRedemptionAdminController::index gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal mengambil data klaim hadiah'
+                'message' => 'Gagal mengambil data klaim hadiah',
             ], 500);
         }
     }
@@ -68,62 +84,64 @@ class RewardRedemptionAdminController extends Controller
     {
         try {
             $validator = Validator::make($request->all(), [
-                'status' => 'required|in:claimed,cancelled'
+                'status' => 'required|in:claimed,cancelled',
             ]);
 
             if ($validator->fails()) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Validasi gagal',
-                    'errors' => $validator->errors()
+                    'errors' => $validator->errors(),
                 ], 422);
             }
 
-            $redemption = RewardRedemption::find($id);
+            $newStatus = $request->input('status');
 
-            if (!$redemption) {
+            $result = DB::transaction(function () use ($id, $newStatus, $request) {
+                $redemption = RewardRedemption::where('id', $id)->lockForUpdate()->first();
+
+                if (!$redemption) {
+                    return ['status' => 404, 'message' => 'Data klaim tidak ditemukan'];
+                }
+
+                if ($redemption->status !== 'pending') {
+                    return ['status' => 400, 'message' => 'Hanya klaim berstatus pending yang dapat diubah.'];
+                }
+
+                $redemption->status = $newStatus;
+                $redemption->confirmed_by = $request->user()->id;
+
+                if ($newStatus === 'claimed') {
+                    $redemption->claimed_at = Carbon::now();
+                } elseif ($newStatus === 'cancelled') {
+                    $this->loyaltyService->refundRedemption($redemption, 'pembatalan klaim hadiah');
+                }
+
+                $redemption->save();
+
+                return ['status' => 200, 'redemption' => $redemption];
+            });
+
+            if ($result['status'] !== 200) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Data klaim tidak ditemukan'
-                ], 404);
+                    'message' => $result['message'],
+                ], $result['status']);
             }
 
-            if ($redemption->status !== 'pending') {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Hanya klaim berstatus pending yang dapat diubah.'
-                ], 400);
-            }
-
-            DB::beginTransaction();
-
-            $redemption->status = $request->status;
-            $redemption->confirmed_by = $request->user()->id;
-
-            if ($request->status === 'claimed') {
-                $redemption->claimed_at = Carbon::now();
-            } elseif ($request->status === 'cancelled') {
-                $this->loyaltyService->refundRedemption($redemption, 'pembatalan klaim hadiah');
-            }
-
-            $redemption->save();
-
-            DB::commit();
-
-            // Load relations for response
-            $redemption->load(['user', 'reward']);
+            $redemption = $result['redemption'];
+            $redemption->load(['user:id,name,email,phone', 'reward:id,type,barang_id,name,image,points_required']);
 
             return response()->json([
                 'success' => true,
                 'message' => 'Status klaim hadiah berhasil diperbarui',
-                'data' => $redemption
+                'data' => $redemption,
             ]);
         } catch (\Exception $e) {
-            DB::rollBack();
             Log::error('RewardRedemptionAdminController::updateStatus gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal memperbarui status'
+                'message' => 'Gagal memperbarui status',
             ], 500);
         }
     }

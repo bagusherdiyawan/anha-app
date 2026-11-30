@@ -10,8 +10,14 @@ class CheckUserRoleUser
 {
     public function handle(Request $request, Closure $next): Response
     {
-        if ($request->user() && in_array($request->user()->role, ['ritel', 'grosir', 'admin'])) {
+        $user = $request->user();
+
+        if ($user && $user->is_active && in_array($user->role, ['ritel', 'grosir', 'admin'], true)) {
             return $next($request);
+        }
+
+        if ($user && !$user->is_active) {
+            return response()->json(['success' => false, 'message' => 'Akun Anda tidak aktif.'], 403);
         }
 
         return response()->json(['success' => false, 'message' => 'Anda tidak memiliki izin untuk mengakses sumber daya [user]'], 403);

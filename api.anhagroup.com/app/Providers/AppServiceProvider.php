@@ -22,10 +22,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        // Batas umum untuk seluruh endpoint API: 90 request/menit per user
+        // Batas umum untuk seluruh endpoint API: 120 request/menit per user
         // (kalau login) atau per IP (kalau belum login).
         RateLimiter::for('api', function ($request) {
-            return Limit::perMinute(1000)->by($request->user()?->id ?: $request->ip());
+            return Limit::perMinute(120)->by($request->user()?->id ?: $request->ip());
         });
 
         // API-only app: jangan pernah coba redirect ke route 'login' saat request

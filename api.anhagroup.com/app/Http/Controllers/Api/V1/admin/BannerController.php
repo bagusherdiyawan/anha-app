@@ -16,28 +16,39 @@ class BannerController extends Controller
      */
     public function index(Request $request)
     {
-        $query = Banner::query();
+        $query = Banner::select(
+            'id',
+            'title',
+            'image_path',
+            'description',
+            'deep_link',
+            'sort_order',
+            'is_active',
+            'starts_at',
+            'ends_at',
+            'created_at',
+            'updated_at'
+        );
 
         // search
-        $search = $request->q ?? $request->search;
-        if ($search) {
-            $query->where('title', 'like', '%' . $search . '%');
+        $search = trim((string) ($request->q ?? $request->search ?? ''));
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where('title', 'like', '%' . $escaped . '%');
         }
 
         // filter active
-        if ($request->has('is_active')) {
+        if ($request->has('is_active') && $request->is_active !== 'all') {
             $query->where('is_active', $request->is_active);
         }
 
-        $perPage = $request->input('per_page', $request->input('limit', 10));
-        if ($perPage === 'all') {
-            $perPage = 1000;
-        }
+        $rawPerPage = $request->input('per_page', $request->input('limit', 10));
+        $perPage = $rawPerPage === 'all' ? 100 : min(max((int) $rawPerPage ?: 10, 1), 100);
 
         $banners = $query
             ->orderBy('sort_order', 'asc')
             ->latest()
-            ->paginate((int) $perPage);
+            ->paginate($perPage);
 
         return BannerResource::collection($banners);
     }

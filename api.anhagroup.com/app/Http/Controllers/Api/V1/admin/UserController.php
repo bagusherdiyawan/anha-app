@@ -15,32 +15,49 @@ class UserController extends Controller
 {
     public function index(Request $request)
     {
-        $query = User::query();
+        $query = User::select(
+            'id',
+            'name',
+            'email',
+            'phone',
+            'address',
+            'role',
+            'kode_grosir',
+            'photo_url',
+            'email_verified_at',
+            'is_active',
+            'created_at',
+            'updated_at'
+        );
 
         // search
-        $search = $request->q ?? $request->search;
-        if ($search) {
-            $query->where(function ($q) use ($search) {
+        $search = trim((string) ($request->q ?? $request->search ?? ''));
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where(function ($q) use ($escaped) {
                 $q
-                    ->where('name', 'like', '%' . $search . '%')
-                    ->orWhere('email', 'like', '%' . $search . '%')
-                    ->orWhere('phone', 'like', '%' . $search . '%');
+                    ->where('name', 'like', '%' . $escaped . '%')
+                    ->orWhere('email', 'like', '%' . $escaped . '%')
+                    ->orWhere('phone', 'like', '%' . $escaped . '%');
             });
         }
 
         // filter role
-        if ($request->role) {
+        if ($request->filled('role') && $request->role !== 'all') {
             $query->where('role', $request->role);
         }
 
-        $perPage = $request->input('per_page', $request->input('limit', 10));
-        if ($perPage === 'all') {
-            $perPage = 1000;
+        // exclude role (misal halaman pelanggan: exclude_role=admin)
+        if ($request->filled('exclude_role')) {
+            $query->where('role', '!=', $request->exclude_role);
         }
+
+        $rawPerPage = $request->input('per_page', $request->input('limit', 10));
+        $perPage = $rawPerPage === 'all' ? 100 : min(max((int) $rawPerPage, 1), 100);
 
         $users = $query
             ->latest()
-            ->paginate((int) $perPage)
+            ->paginate($perPage)
             ->appends($request->query());
 
         return UserResource::collection($users);
@@ -50,9 +67,9 @@ class UserController extends Controller
     {
         $validated = $request->validate([
             'name' => 'required|string|max:255',
-            'phone' => 'required|unique:users,phone',
+            'phone' => 'required|string|max:20|unique:users,phone',
             'address' => 'nullable|string',
-            'role' => 'required|string|max:6',
+            'role' => 'required|in:ritel,grosir',
             'photo' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
         ]);
 
@@ -113,9 +130,9 @@ class UserController extends Controller
 
         $validated = $request->validate([
             'name' => 'sometimes|required|string|max:255',
-            'phone' => 'sometimes|nullable|string|unique:users,phone,' . $user->id,
+            'phone' => 'sometimes|nullable|string|max:20|unique:users,phone,' . $user->id,
             'address' => 'nullable|string',
-            'role' => 'sometimes|required|string|max:6',
+            'role' => 'sometimes|required|in:admin,ritel,grosir',
             'photo' => 'nullable|image|mimes:jpg,jpeg,png,webp|max:2048',
         ]);
 
@@ -158,6 +175,7 @@ class UserController extends Controller
             Storage::disk('public')->delete($user->photo_url);
         }
 
+        $user->tokens()->delete();
         $user->delete();
 
         return response()->json([

@@ -7,94 +7,138 @@ use App\Models\Barang;
 use App\Models\BarangFoto;
 use App\Models\Barangs_hrg_grosir;
 use App\Models\Barangs_hrg_ritel;
+use Exception;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
 
 class BarangController extends Controller
 {
+    private function resolveLimit(Request $request, int $default = 20, int $max = 100): int
+    {
+        $raw = $request->query('limit', $request->query('per_page', $default));
+        if ($raw === 'all') {
+            return $max;
+        }
+
+        $parsed = (int) $raw;
+
+        return $parsed > 0 ? min($parsed, $max) : $default;
+    }
+
+    private function resolveKeyword(Request $request): ?string
+    {
+        foreach (['q', 'search', 'kode_barang', 'kode'] as $param) {
+            $value = $request->query($param);
+            if (is_string($value)) {
+                $trimmed = trim($value);
+                if ($trimmed !== '') {
+                    return $trimmed;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function applyKeywordFilter($query, ?string $keyword): void
+    {
+        $trimmed = trim((string) $keyword);
+        if ($trimmed === '') {
+            return;
+        }
+
+        $escaped = addcslashes($trimmed, '%_\\');
+        $query->where(function ($q) use ($escaped) {
+            $q->where('barangs.nama_barang', 'like', '%' . $escaped . '%')
+                ->orWhere('barangs.kode_barang', 'like', '%' . $escaped . '%')
+                ->orWhere('barangs.barcode', 'like', '%' . $escaped . '%');
+        });
+
+        // Prioritaskan kecocokan persis kode_barang / barcode di urutan teratas
+        $query->orderByRaw(
+            'CASE WHEN barangs.kode_barang = ? OR barangs.barcode = ? THEN 0 WHEN barangs.kode_barang LIKE ? THEN 1 ELSE 2 END',
+            [$trimmed, $trimmed, $escaped . '%']
+        );
+    }
+
+    private function parseActiveFilter(?string $value): ?int
+    {
+        if ($value === null || $value === '' || $value === 'all') {
+            return null;
+        }
+
+        $lower = strtolower(trim($value));
+        if (in_array($lower, ['true', '1', 'active', 'aktif'], true)) {
+            return 1;
+        }
+        if (in_array($lower, ['false', '0', 'inactive', 'nonaktif'], true)) {
+            return 0;
+        }
+
+        return null;
+    }
+
     public function index(Request $request)
     {
         try {
-            $limit = $request->query('limit');
-            $keyword = $request->query('q');
+            $limit = $this->resolveLimit($request);
+            $keyword = $this->resolveKeyword($request);
             $kategori = $request->query('kategori');
-            $status_active_ritel = $request->query('status_active_ritel');
-            $status_active_grosir = $request->query('status_active_grosir');
+            $statusRitel = $this->parseActiveFilter($request->query('status_active_ritel'));
+            $statusGrosir = $this->parseActiveFilter($request->query('status_active_grosir'));
 
             $barangs = Barang::select(
                 'barangs.id',
-                'nama_barang',
-                'kode_barang',
-                'barcode',
-                'satuan',
+                'barangs.nama_barang',
+                'barangs.kode_barang',
+                'barangs.barcode',
+                'barangs.satuan',
                 'barangs_satuan.nama as satuan_nama',
                 'barangs.deskripsi',
                 'barangs_hrg_ritel.harga as harga_ritel',
                 'barangs_hrg_grosir.harga as harga_grosir',
                 'barangs_hrg_ritel.is_active as status_ritel',
                 'barangs_hrg_grosir.is_active as status_grosir',
-                'kode_kategori',
+                'barangs.kode_kategori',
                 'kategori_barangs.nama as nama_kategori',
-                'rating',
+                'barangs.rating',
                 'barangs.stock',
                 'barangs.is_available',
                 DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as foto')
             )
-                ->where(function ($q) use ($keyword) {
-                    $q->where('nama_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('kode_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('barcode', 'like', '%' . $keyword . '%');
-                })
-                ->orderBy('id', 'desc');
+                ->leftJoin('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan')
+                ->leftJoin('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori')
+                ->leftJoin('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id')
+                ->leftJoin('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id');
 
-            $barangs->join('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan');
-            $barangs->join('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori');
-            $barangs->join('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id');
-            $barangs->join('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id');
+            $this->applyKeywordFilter($barangs, $keyword);
+            $barangs->orderBy('barangs.id', 'desc');
 
-            if (!empty($kategori)) {
-                $barangs->where('kode_kategori', $kategori);
+            if (!empty($kategori) && $kategori !== 'all') {
+                $barangs->where('barangs.kode_kategori', $kategori);
             }
 
-            // if (!empty($status_active_ritel) && !empty($status_active_grosir)) {
-            //     $barangs
-            //         ->where('barangs_hrg_ritel.is_active', $status_active_ritel)
-            //         ->orWhere('barangs_hrg_grosir.is_active', $status_active_grosir);
-            // }
-
-
-            if (!empty($status_active_ritel)) {
-                if ($status_active_ritel == 'true') {
-                    $status_active_ritelThen = 1;
-                }
-                else if ($status_active_ritel == 'false') {
-                    $status_active_ritelThen = 0;
-                }
-                $barangs->where('barangs_hrg_ritel.is_active', $status_active_ritelThen);
+            if ($statusRitel !== null) {
+                $barangs->where('barangs_hrg_ritel.is_active', $statusRitel);
             }
 
-
-            if (!empty($status_active_grosir)) {
-                if ($status_active_grosir == 'true') {
-                    $status_active_grosirThen = 1;
-                }
-                else if ($status_active_grosir == 'false') {
-                    $status_active_grosirThen = 0;
-                }
-                $barangs->where('barangs_hrg_grosir.is_active', $status_active_grosirThen);
+            if ($statusGrosir !== null) {
+                $barangs->where('barangs_hrg_grosir.is_active', $statusGrosir);
             }
-
-            // exit();
 
             return response()->json([
                 'success' => true,
-                'message' => 'Barang ritel berhasil ditemukan',
+                'message' => 'Barang berhasil ditemukan',
                 'data' => $barangs->paginate($limit),
             ]);
         } catch (Exception $e) {
+            Log::error('BarangController::index gagal', ['exception' => $e]);
+
             return response()->json([
                 'success' => false,
                 'message' => 'Terjadi kesalahan menghubungkan ke server',
@@ -415,43 +459,58 @@ class BarangController extends Controller
     public function getDataRitel(Request $request)
     {
         try {
-            $limit = $request->query('limit');
-            $keyword = $request->query('q');
+            $limit = $this->resolveLimit($request);
+            $keyword = $this->resolveKeyword($request);
             $kategori = $request->query('kategori');
-            $status_active = $request->query('status_active');
+            $statusActive = $this->parseActiveFilter($request->query('status_active'));
 
-            $barangs = Barang::select('barangs.id', 'nama_barang', 'kode_barang', 'barcode', 'satuan', 'barangs_satuan.nama as satuan_nama', 'barangs.deskripsi', 'barangs_hrg_ritel.harga', 'barangs_hrg_ritel.is_active', 'kode_kategori', 'kategori_barangs.nama as nama_kategori', 'rating', DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as foto'))
-                ->where(function ($q) use ($keyword) {
-                    $q->where('nama_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('kode_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('barcode', 'like', '%' . $keyword . '%');
-                })
-                ->orderBy('id', 'desc');
+            $barangs = Barang::select(
+                'barangs.id',
+                'barangs.nama_barang',
+                'barangs.kode_barang',
+                'barangs.barcode',
+                'barangs.satuan',
+                'barangs_satuan.nama as satuan_nama',
+                'barangs.deskripsi',
+                'barangs_hrg_ritel.harga',
+                'barangs_hrg_ritel.is_active',
+                'barangs.kode_kategori',
+                'kategori_barangs.nama as nama_kategori',
+                'barangs.rating',
+                DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as foto')
+            )
+                ->leftJoin('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan')
+                ->join('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id')
+                ->leftJoin('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori');
 
-            $barangs->join('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan');
-            $barangs->join('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id')->join('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori');
+            $this->applyKeywordFilter($barangs, $keyword);
+            $barangs->orderBy('barangs.id', 'desc');
 
-            if (!empty($kategori)) {
-                $barangs->where('kode_kategori', $kategori);
+            if (!empty($kategori) && $kategori !== 'all') {
+                $barangs->where('barangs.kode_kategori', $kategori);
             }
 
-            if (!empty($status_active)) {
-                $barangs->where('barangs_hrg_ritel.is_active', $status_active);
+            if ($statusActive !== null) {
+                $barangs->where('barangs_hrg_ritel.is_active', $statusActive);
             }
 
-            if ($barangs->exists()) {
+            $paginated = $barangs->paginate($limit);
+
+            if ($paginated->isNotEmpty()) {
                 return response()->json([
                     'success' => true,
                     'message' => 'Barang ritel berhasil ditemukan',
-                    'data' => $barangs->paginate($limit),
+                    'data' => $paginated,
                 ]);
-            } else {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Barang ritel tidak ditemukan',
-                ], 404);
             }
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Barang ritel tidak ditemukan',
+            ], 404);
         } catch (Exception $e) {
+            Log::error('BarangController::getDataRitel gagal', ['exception' => $e]);
+
             return response()->json([
                 'success' => false,
                 'message' => 'Terjadi kesalahan menghubungkan ke server',
@@ -462,44 +521,58 @@ class BarangController extends Controller
     public function getDataGrosir(Request $request)
     {
         try {
-            $limit = $request->query('limit');
-            $keyword = $request->query('q');
+            $limit = $this->resolveLimit($request);
+            $keyword = $this->resolveKeyword($request);
             $kategori = $request->query('kategori');
-            $status_active = $request->query('status_active');
+            $statusActive = $this->parseActiveFilter($request->query('status_active'));
 
-            $barangs = Barang::select('barangs.id', 'nama_barang', 'kode_barang', 'barcode', 'satuan', 'barangs_satuan.nama as satuan_nama', 'barangs.deskripsi', 'barangs_hrg_grosir.harga', 'barangs_hrg_grosir.is_active', 'kode_kategori', 'kategori_barangs.nama as nama_kategori', 'rating', DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as foto'))
-                ->where(function ($q) use ($keyword) {
-                    $q->where('nama_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('kode_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('barcode', 'like', '%' . $keyword . '%');
-                })
-                ->orderBy('id', 'desc');
+            $barangs = Barang::select(
+                'barangs.id',
+                'barangs.nama_barang',
+                'barangs.kode_barang',
+                'barangs.barcode',
+                'barangs.satuan',
+                'barangs_satuan.nama as satuan_nama',
+                'barangs.deskripsi',
+                'barangs_hrg_grosir.harga',
+                'barangs_hrg_grosir.is_active',
+                'barangs.kode_kategori',
+                'kategori_barangs.nama as nama_kategori',
+                'barangs.rating',
+                DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as foto')
+            )
+                ->leftJoin('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan')
+                ->join('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id')
+                ->leftJoin('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori');
 
-            $barangs->join('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan');
-            $barangs->join('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id')->join('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori');
+            $this->applyKeywordFilter($barangs, $keyword);
+            $barangs->orderBy('barangs.id', 'desc');
 
-
-            if (!empty($kategori)) {
-                $barangs->where('kode_kategori', $kategori);
+            if (!empty($kategori) && $kategori !== 'all') {
+                $barangs->where('barangs.kode_kategori', $kategori);
             }
 
-            if (!empty($status_active)) {
-                $barangs->where('barangs_hrg_grosir.is_active', $status_active);
+            if ($statusActive !== null) {
+                $barangs->where('barangs_hrg_grosir.is_active', $statusActive);
             }
 
-            if ($barangs->exists()) {
+            $paginated = $barangs->paginate($limit);
+
+            if ($paginated->isNotEmpty()) {
                 return response()->json([
                     'success' => true,
-                    'message' => 'Barang ritel berhasil ditemukan',
-                    'data' => $barangs->paginate($limit),
+                    'message' => 'Barang grosir berhasil ditemukan',
+                    'data' => $paginated,
                 ]);
-            } else {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Barang ritel tidak ditemukan',
-                ], 404);
             }
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Barang grosir tidak ditemukan',
+            ], 404);
         } catch (Exception $e) {
+            Log::error('BarangController::getDataGrosir gagal', ['exception' => $e]);
+
             return response()->json([
                 'success' => false,
                 'message' => 'Terjadi kesalahan menghubungkan ke server',

@@ -16,16 +16,34 @@ class AlamatAdminController extends Controller
      */
     public function index(Request $request)
     {
-        $query = Alamat::with('user');
+        $query = Alamat::select(
+            'id',
+            'user_id',
+            'label',
+            'recipient_name',
+            'phone',
+            'address',
+            'district',
+            'city',
+            'province',
+            'postal_code',
+            'notes',
+            'default',
+            'latitude',
+            'longitude',
+            'created_at'
+        )->with('user:id,name,email,phone');
 
         // search
-        if ($request->search) {
-            $query->where(function ($q) use ($request) {
+        $search = trim((string) ($request->search ?? $request->q ?? ''));
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where(function ($q) use ($escaped) {
                 $q
-                    ->where('recipient_name', 'like', '%' . $request->search . '%')
-                    ->orWhere('phone', 'like', '%' . $request->search . '%')
-                    ->orWhere('city', 'like', '%' . $request->search . '%')
-                    ->orWhere('province', 'like', '%' . $request->search . '%');
+                    ->where('recipient_name', 'like', '%' . $escaped . '%')
+                    ->orWhere('phone', 'like', '%' . $escaped . '%')
+                    ->orWhere('city', 'like', '%' . $escaped . '%')
+                    ->orWhere('province', 'like', '%' . $escaped . '%');
             });
         }
 
@@ -34,9 +52,11 @@ class AlamatAdminController extends Controller
             $query->where('user_id', $request->user_id);
         }
 
+        $perPage = min(max((int) ($request->per_page ?? $request->limit ?? 10), 1), 100);
+
         $alamat = $query
             ->latest()
-            ->paginate($request->per_page ?? 10)
+            ->paginate($perPage)
             ->appends($request->query());
 
         return AlamatPengirimanResource::collection($alamat);

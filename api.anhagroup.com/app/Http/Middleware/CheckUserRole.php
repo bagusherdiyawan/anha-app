@@ -10,10 +10,16 @@ class CheckUserRole
 {
     public function handle(Request $request, Closure $next): Response
     {
-        if ($request->user() && $request->user()->role === 'admin') {
+        $user = $request->user();
+
+        if ($user && $user->is_active && $user->role === 'admin') {
             return $next($request);
         }
 
-        return response()->json(['message' => 'Anda tidak memiliki izin untuk mengakses sumber daya ini.'], 403);
+        if ($user && !$user->is_active) {
+            return response()->json(['success' => false, 'message' => 'Akun Anda tidak aktif.'], 403);
+        }
+
+        return response()->json(['success' => false, 'message' => 'Anda tidak memiliki izin untuk mengakses sumber daya ini.'], 403);
     }
 }

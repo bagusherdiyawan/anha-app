@@ -43,7 +43,7 @@
                     <div class="space-y-1.5 relative md:col-span-2" id="field-barang" data-search-select data-url="{{ route('products.search') }}">
                         <label for="barang" class="text-sm font-medium">Pilih barang</label>
                         <input id="barang" type="text" class="form-input" data-search-input
-                            value="{{ $fieldValue('barang.nama_barang') }}" placeholder="Cari nama produk...">
+                            value="{{ $fieldValue('barang.nama_barang') }}" placeholder="Cari nama atau kode produk...">
                         <input type="hidden" name="barang_id" data-search-value value="{{ $fieldValue('barang_id') }}">
                         <p class="text-xs text-muted-foreground">Nama, deskripsi, dan gambar reward mengikuti produk yang dipilih.</p>
                         <ul data-search-result class="absolute z-10 hidden w-full rounded-md border border-primary bg-card"></ul>

@@ -14,19 +14,18 @@ class KeranjangController extends Controller
 {
     use ApiResponse;
 
-    // Sinkronisasi harga terbaru sebelum load keranjang
-    private function syncCartPrices(Request $request)
+    private function priceRelationForRole(?string $role): string
     {
-        $keranjangs = Keranjang::with(['barang.hargaRitel', 'barang.hargaGrosir'])
-            ->where('user_id', $request->user()->id)
-            ->get();
+        return $role === 'grosir' ? 'barang.hargaGrosir:id,id_barang,harga,is_active' : 'barang.hargaRitel:id,id_barang,harga,is_active';
+    }
 
-        $role = $request->user()->role;
-
+    // Sinkronisasi harga terbaru pada koleksi keranjang yang sudah di-load
+    private function syncLoadedCartPrices($keranjangs, ?string $role): void
+    {
         foreach ($keranjangs as $item) {
             $latestPrice = $item->barang?->activePriceForRole($role);
 
-            if ($latestPrice !== null && $item->harga != $latestPrice) {
+            if ($latestPrice !== null && (int) $item->harga !== (int) $latestPrice) {
                 $item->harga = $latestPrice;
                 $item->subtotal = $latestPrice * $item->qty;
                 $item->save();
@@ -40,22 +39,23 @@ class KeranjangController extends Controller
         return $keranjangItem->barang?->activePriceForRole($request->user()->role) !== null;
     }
 
-    // tampilkan semua keranjang user
+    // tampilkan semua keranjang user (1 query saja, tanpa SELECT * dan tanpa bocor harga role lain)
     public function index(Request $request)
     {
-        $this->syncCartPrices($request);
+        $role = $request->user()->role;
 
-        $keranjang = Keranjang::select('id', 'barang_id', 'qty', 'harga', 'subtotal')
+        $keranjang = Keranjang::select('id', 'user_id', 'barang_id', 'qty', 'harga', 'subtotal')
             ->with([
                 'barang:id,nama_barang,kode_barang,satuan,deskripsi,rating,stock,is_available',
                 'barang.satuanBarang' => fn ($q) => $q->withTrashed()->select('id', 'nama'),
-                'barang.hargaRitel',
-                'barang.hargaGrosir',
+                $this->priceRelationForRole($role),
             ])
             ->where('user_id', $request->user()->id)
             ->get();
 
-        $items = $keranjang->transform(function ($item) use ($request) {
+        $this->syncLoadedCartPrices($keranjang, $role);
+
+        $items = $keranjang->map(function ($item) use ($request) {
             $satuanNama = $item->barang?->resolvedSatuanName() ?? 'pcs';
 
             return [
@@ -74,10 +74,11 @@ class KeranjangController extends Controller
                     && (bool) $item->barang?->is_available
                     && $item->barang?->stock > 0,
             ];
-        });
+        })->values();
 
-        $subtotal_all = $keranjang->sum('subtotal');
-        $total_point = $keranjang->count() > 0 ? intval($subtotal_all / SystemConfig::points_rate_per_point()) : 0;
+        $subtotal_all = (int) $keranjang->sum('subtotal');
+        $pointsRate = (int) SystemConfig::points_rate_per_point();
+        $total_point = ($keranjang->count() > 0 && $pointsRate > 0) ? intdiv($subtotal_all, $pointsRate) : 0;
         $minimumPurchase = (int) SystemConfig::get('minimum_purchase_amount', 0);
         $shippingEnabled = filter_var(SystemConfig::get('shipping_enabled', false), FILTER_VALIDATE_BOOLEAN);
         $shippingFlatRate = max(0, (int) SystemConfig::get('shipping_flat_rate', 0));
@@ -100,15 +101,17 @@ class KeranjangController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'barang_id' => 'required|exists:barangs,id',
-            'qty' => 'required|integer|min:1'
+            'qty' => 'required|integer|min:1',
         ]);
 
         if ($validator->fails()) {
             return $this->errorResponse($validator->errors(), 422);
         }
 
-        $barang = Barang::with(['hargaRitel', 'hargaGrosir'])->find($request->barang_id);
-        $harga = $barang?->activePriceForRole($request->user()->role);
+        $role = $request->user()->role;
+        $priceRel = $role === 'grosir' ? 'hargaGrosir:id,id_barang,harga,is_active' : 'hargaRitel:id,id_barang,harga,is_active';
+        $barang = Barang::select('id', 'stock', 'is_available')->with([$priceRel])->find($request->barang_id);
+        $harga = $barang?->activePriceForRole($role);
 
         if ($harga === null) {
             return $this->errorResponse('Barang ini sedang tidak aktif atau habis.', 400);
@@ -119,7 +122,8 @@ class KeranjangController extends Controller
         }
 
         // cek apakah barang sudah ada di keranjang
-        $keranjang = Keranjang::where('user_id', $request->user()->id)
+        $keranjang = Keranjang::select('id', 'user_id', 'barang_id', 'qty', 'harga', 'subtotal')
+            ->where('user_id', $request->user()->id)
             ->where('barang_id', $request->barang_id)
             ->first();
 
@@ -138,7 +142,7 @@ class KeranjangController extends Controller
             $keranjang->subtotal = $keranjang->qty * $harga;
             $keranjang->save();
         } else {
-            $keranjang = Keranjang::create([
+            Keranjang::create([
                 'user_id' => $request->user()->id,
                 'barang_id' => $request->barang_id,
                 'qty' => $request->qty,
@@ -154,28 +158,33 @@ class KeranjangController extends Controller
     }
 
     // update qty
-
     public function update(Request $request, $id)
     {
         $validator = Validator::make($request->all(), [
-            'qty' => 'required|integer|min:1'
+            'qty' => 'required|integer|min:1',
         ]);
 
         if ($validator->fails()) {
             return response()->json([
                 'success' => false,
-                'errors' => $validator->errors()
+                'errors' => $validator->errors(),
             ], 422);
         }
 
-        $keranjang = Keranjang::with(['barang.hargaRitel', 'barang.hargaGrosir'])
+        $role = $request->user()->role;
+
+        $keranjang = Keranjang::select('id', 'user_id', 'barang_id', 'qty', 'harga', 'subtotal')
+            ->with([
+                'barang:id,nama_barang,kode_barang,satuan,stock,is_available',
+                $this->priceRelationForRole($role),
+            ])
             ->where('user_id', $request->user()->id)
             ->find($id);
 
         if (!$keranjang) {
             return response()->json([
                 'success' => false,
-                'message' => 'Keranjang tidak ditemukan'
+                'message' => 'Keranjang tidak ditemukan',
             ], 404);
         }
 
@@ -194,59 +203,64 @@ class KeranjangController extends Controller
             ], 400);
         }
 
-        $activePrice = $keranjang->barang?->activePriceForRole($request->user()->role);
-        if ($activePrice !== null) {
-            $keranjang->harga = $activePrice;
+        $activePrice = $keranjang->barang?->activePriceForRole($role);
+        if ($activePrice === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Barang ini sedang tidak aktif.',
+            ], 400);
         }
+
+        $keranjang->harga = $activePrice;
         $keranjang->qty = $request->qty;
         $keranjang->subtotal = $keranjang->harga * $request->qty;
         $keranjang->save();
 
+        // Sembunyikan relasi harga mentah agar tidak membocorkan harga role lain
+        $keranjang->barang?->makeHidden(['hargaRitel', 'hargaGrosir']);
+
         return response()->json([
             'success' => true,
             'message' => 'Keranjang berhasil diupdate',
-            'data' => $keranjang
+            'data' => $keranjang,
         ]);
     }
 
     // hapus item keranjang
     public function destroy(Request $request, $id)
     {
-        $keranjang = Keranjang::where('user_id', $request->user()->id)
-            ->find($id);
+        $deleted = Keranjang::where('user_id', $request->user()->id)
+            ->where('id', $id)
+            ->delete();
 
-        if (!$keranjang) {
+        if (!$deleted) {
             return response()->json([
                 'success' => false,
-                'message' => 'Keranjang tidak ditemukan'
+                'message' => 'Keranjang tidak ditemukan',
             ], 404);
         }
 
-        $keranjang->delete();
-
         return response()->json([
             'success' => true,
-            'message' => 'Item keranjang berhasil dihapus'
+            'message' => 'Item keranjang berhasil dihapus',
         ]);
     }
 
     // kosongkan keranjang
     public function destroyAll(Request $request)
     {
-        $keranjang = Keranjang::where('user_id', $request->user()->id)->get();
+        $deleted = Keranjang::where('user_id', $request->user()->id)->delete();
 
-        if ($keranjang->count() == 0) {
+        if ($deleted === 0) {
             return response()->json([
                 'success' => false,
-                'message' => 'Keranjang kosong'
+                'message' => 'Keranjang kosong',
             ], 400);
         }
 
-        Keranjang::where('user_id', $request->user()->id)->delete();
-
         return response()->json([
             'success' => true,
-            'message' => 'Keranjang berhasil dikosongkan'
+            'message' => 'Keranjang berhasil dikosongkan',
         ]);
     }
 }

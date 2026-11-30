@@ -320,18 +320,17 @@ ready(() => {
         confirmCancel?.focus();
     };
 
-    document.querySelectorAll("form[data-confirm]").forEach((form) => {
-        form.addEventListener("submit", (event) => {
-            if (!confirmModal) return;
+    document.addEventListener("submit", (event) => {
+        const form = event.target.closest?.("form[data-confirm]");
+        if (!form || !confirmModal) return;
 
-            if (form.dataset.confirmed === "true") {
-                delete form.dataset.confirmed;
-                return;
-            }
+        if (form.dataset.confirmed === "true") {
+            delete form.dataset.confirmed;
+            return;
+        }
 
-            event.preventDefault();
-            openConfirmModal(form);
-        });
+        event.preventDefault();
+        openConfirmModal(form);
     });
 
     confirmAccept?.addEventListener("click", () => {
@@ -695,6 +694,83 @@ ready(() => {
             if (!container.contains(event.target)) {
                 results.classList.add("hidden");
             }
+        });
+    });
+
+    document.querySelectorAll("form[data-auto-search-form]").forEach((form) => {
+        const targetSelector = form.getAttribute("data-auto-search-target");
+        const targetEl = targetSelector ? document.querySelector(targetSelector) : null;
+        if (!targetEl) return;
+
+        let activeController = null;
+
+        const buildTargetUrl = () => {
+            const url = new URL(form.getAttribute("action") || window.location.pathname, window.location.origin);
+            const params = new URLSearchParams();
+            const formData = new FormData(form);
+
+            for (const [key, rawVal] of formData.entries()) {
+                const value = String(rawVal).trim();
+                if (value !== "") {
+                    params.set(key, value);
+                }
+            }
+
+            url.search = params.toString();
+            return url;
+        };
+
+        const runAutoSearch = async () => {
+            const url = buildTargetUrl();
+
+            if (activeController) {
+                activeController.abort();
+            }
+            activeController = new AbortController();
+            targetEl.classList.add("opacity-60", "transition-opacity");
+
+            try {
+                const response = await fetch(url.toString(), {
+                    method: "GET",
+                    headers: { "X-Requested-With": "XMLHttpRequest" },
+                    signal: activeController.signal,
+                });
+
+                if (!response.ok) {
+                    form.submit();
+                    return;
+                }
+
+                const html = await response.text();
+                const doc = new DOMParser().parseFromString(html, "text/html");
+                const nextTarget = doc.querySelector(targetSelector);
+
+                if (!nextTarget) {
+                    form.submit();
+                    return;
+                }
+
+                targetEl.innerHTML = nextTarget.innerHTML;
+                window.history.replaceState({}, "", url.toString());
+                createIcons({ icons, attrs: { "stroke-width": 2 } });
+            } catch (error) {
+                if (error.name === "AbortError") {
+                    return;
+                }
+                form.submit();
+            } finally {
+                targetEl.classList.remove("opacity-60");
+            }
+        };
+
+        const debouncedAutoSearch = debounce(runAutoSearch, 400);
+
+        form.querySelectorAll('input[type="text"], input[type="search"]').forEach((input) => {
+            input.addEventListener("input", debouncedAutoSearch);
+        });
+
+        form.querySelectorAll("select").forEach((select) => {
+            select.addEventListener("change", runAutoSearch);
         });
     });
 

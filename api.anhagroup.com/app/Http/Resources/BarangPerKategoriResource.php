@@ -13,6 +13,8 @@ class BarangPerKategoriResource extends JsonResource
             ? $this->resource->resolvedSatuanName()
             : ($this->satuan ?? 'pcs');
 
+        $fotos = method_exists($this->resource, 'fotoUrls') ? $this->resource->fotoUrls() : [];
+
         return [
 
             'id' => $this->id,
@@ -34,9 +36,9 @@ class BarangPerKategoriResource extends JsonResource
                 'name' => $this->category?->name,
             ],
 
-            'primary_image_url' => $this->primary_image_url,
+            'primary_image_url' => $this->primary_image_url ?? ($fotos[0] ?? null),
 
-            'fotos' => method_exists($this->resource, 'fotoUrls') ? $this->resource->fotoUrls() : [],
+            'fotos' => $fotos,
 
             'retail_price' => (int) $this->harga,
 

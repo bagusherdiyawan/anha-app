@@ -204,4 +204,15 @@ class NotificationController extends Controller
 
         return array_values(array_unique(array_filter($photos)));
     }
+
+    private function backForApiException(ApiException $exception): RedirectResponse
+    {
+        if ($exception->status === 401) {
+            session()->forget(['api_token', 'token_type', 'auth_user']);
+
+            return redirect()->route('login')->with('error', 'Sesi API berakhir. Silakan login ulang.');
+        }
+
+        return back()->with('error', $exception->getMessage());
+    }
 }

@@ -23,7 +23,11 @@ class BarangResource extends JsonResource
         $data['satuan_nama'] = $resolvedSatuan;
 
         if (method_exists($this->resource, 'fotoUrls')) {
-            $data['fotos'] = $this->resource->fotoUrls();
+            $fotos = $this->resource->fotoUrls();
+            $data['fotos'] = $fotos;
+            if (empty($data['primary_image_url'])) {
+                $data['primary_image_url'] = $fotos[0] ?? null;
+            }
         }
 
         return $data;

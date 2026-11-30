@@ -32,12 +32,10 @@ class SystemConfig extends Model
         Cache::forget("config:{$key}");
     }
 
-    public static function points_rate_per_point()
+    public static function points_rate_per_point(): int
     {
-        $value = SystemConfig::select('value')->where('key', 'points_rate_per_point')->first();
-        if ($value) {
-            return $value->value;
-        }
-        return 0;
+        $value = (int) static::get('points_rate_per_point', 0);
+
+        return max(0, $value);
     }
 }

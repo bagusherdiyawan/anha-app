@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Barang;
 use App\Models\Order;
 use App\Models\PointTransaction;
+use App\Models\User;
 use Illuminate\Support\Facades\DB;
 
 class OrderService
@@ -25,7 +26,7 @@ class OrderService
     public function restoreVoucher(Order $order): void
     {
         if ($order->voucher_id) {
-            $voucher = \App\Models\Voucher::find($order->voucher_id);
+            $voucher = \App\Models\Voucher::where('id', $order->voucher_id)->lockForUpdate()->first();
             if ($voucher && $voucher->is_used) {
                 $voucher->update([
                     'is_used' => false,
@@ -46,17 +47,19 @@ class OrderService
             return;
         }
 
-        $alreadyAwarded = PointTransaction::where('user_id', $order->user_id)
-            ->where('reference_type', Order::class)
-            ->where('reference_id', $order->id)
-            ->where('type', 'earn')
-            ->exists();
-
-        if ($alreadyAwarded) {
-            return;
-        }
-
         DB::transaction(function () use ($order) {
+            User::where('id', $order->user_id)->lockForUpdate()->first();
+
+            $alreadyAwarded = PointTransaction::where('user_id', $order->user_id)
+                ->where('reference_type', Order::class)
+                ->where('reference_id', $order->id)
+                ->where('type', 'earn')
+                ->exists();
+
+            if ($alreadyAwarded) {
+                return;
+            }
+
             $currentPoints = (int) PointTransaction::where('user_id', $order->user_id)->sum('amount');
             $newBalance = $currentPoints + $order->estimated_points;
 
@@ -81,22 +84,24 @@ class OrderService
             return;
         }
 
-        $alreadyAwarded = PointTransaction::where('user_id', $order->user_id)
-            ->where('reference_type', Order::class)
-            ->where('reference_id', $order->id)
-            ->where('type', 'earn')
-            ->exists();
-
-        $alreadyClawedBack = PointTransaction::where('reference_type', Order::class)
-            ->where('reference_id', $order->id)
-            ->where('type', 'adjustment')
-            ->exists();
-
-        if (!$alreadyAwarded || $alreadyClawedBack) {
-            return;
-        }
-
         DB::transaction(function () use ($order) {
+            User::where('id', $order->user_id)->lockForUpdate()->first();
+
+            $alreadyAwarded = PointTransaction::where('user_id', $order->user_id)
+                ->where('reference_type', Order::class)
+                ->where('reference_id', $order->id)
+                ->where('type', 'earn')
+                ->exists();
+
+            $alreadyClawedBack = PointTransaction::where('reference_type', Order::class)
+                ->where('reference_id', $order->id)
+                ->where('type', 'adjustment')
+                ->exists();
+
+            if (!$alreadyAwarded || $alreadyClawedBack) {
+                return;
+            }
+
             $currentPoints = (int) PointTransaction::where('user_id', $order->user_id)->sum('amount');
             $newBalance = $currentPoints - $order->estimated_points;
 

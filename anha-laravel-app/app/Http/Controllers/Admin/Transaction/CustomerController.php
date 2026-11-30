@@ -40,7 +40,19 @@ class CustomerController extends Controller
 
     private function resourceIndex(Request $request, array $resource, string $key): View
     {
-        $query = ['page' => 1, 'limit' => '10000'];
+        $rawLimit = (string) $request->query('limit', '20');
+        $perPage = match ($rawLimit) {
+            '10', '20', '50', '100' => (int) $rawLimit,
+            'all' => 100,
+            default => 20,
+        };
+
+        $query = [
+            'page' => max(1, (int) $request->query('page', 1)),
+            'limit' => $perPage,
+            'exclude_role' => 'admin',
+        ];
+
         $roleFilter = $this->cleanQuery($request, ['role']);
         if ($roleFilter !== []) {
             $query = array_merge($query, $roleFilter);
@@ -52,40 +64,13 @@ class CustomerController extends Controller
         try {
             $payload = $this->api->get($resource['endpoint'], $query);
             $list = $this->api->unwrapList($payload);
-            $filtered = array_values(array_filter(
-                $list['rows'],
-                fn ($row) => strtolower((string) data_get($row, 'role')) !== 'admin'
-            ));
-
-            $page = max(1, (int) $request->query('page', 1));
-            $rawLimit = (string) $request->query('limit', '20');
-            $perPage = match ($rawLimit) {
-                'all' => max(1, count($filtered)),
-                '10', '50' => (int) $rawLimit,
-                default => 20,
-            };
-
-            $total = count($filtered);
-            $lastPage = max(1, (int) ceil($total / $perPage));
-            $page = min($page, $lastPage);
-            $start = ($page - 1) * $perPage;
-            $rows = array_slice($filtered, $start, $perPage);
-
-            $meta = [
-                'current_page' => $page,
-                'last_page' => $lastPage,
-                'per_page' => $perPage,
-                'total' => $total,
-                'from' => $total === 0 ? null : $start + 1,
-                'to' => $total === 0 ? null : $start + count($rows),
-            ];
 
             return view($resource['indexView'], [
                 'title' => $resource['title'],
                 'resourceKey' => $key,
                 'resource' => $resource,
-                'rows' => $rows,
-                'meta' => $meta,
+                'rows' => $list['rows'],
+                'meta' => $list['meta'],
                 'filters' => $request->query(),
                 'filterOptions' => [],
             ]);

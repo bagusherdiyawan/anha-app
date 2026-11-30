@@ -4,7 +4,10 @@ namespace App\Http\Controllers\Api\V1\admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\Kategori_barang;
+use Exception;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rule;
@@ -14,34 +17,46 @@ class Kategori_barangController extends Controller
     public function index(Request $request)
     {
         try {
-            $limit = $request->query('limit');
-            $keyword = $request->query('q');
+            $isSimple = $request->boolean('simple');
+            $rawLimit = $request->query('limit', $request->query('per_page', $isSimple ? 200 : 20));
+            $maxLimit = $isSimple ? 250 : 100;
+            $limit = $rawLimit === 'all'
+                ? $maxLimit
+                : min(max((int) $rawLimit ?: ($isSimple ? 200 : 20), 1), $maxLimit);
 
-            if ($limit == 0) {
-                $limit = 1000000;
+            $keyword = trim((string) $request->query('q', $request->query('search', '')));
+
+            if ($isSimple) {
+                $query = Kategori_barang::select('id', 'kode', 'nama', 'status_active', 'landing')
+                    ->orderBy('nama', 'asc');
+            } else {
+                $query = Kategori_barang::select('id', 'kode', 'nama', 'deskripsi', 'foto', 'status_active', 'landing', 'created_at', 'updated_at')
+                    ->withCount('barangs')
+                    ->orderBy('landing', 'desc')
+                    ->orderBy('id', 'desc');
             }
 
-            $query = Kategori_barang::withCount('barangs')
-                ->when($keyword, function ($q) use ($keyword) {
-                    $q->where(function ($sub) use ($keyword) {
-                        $sub->where('nama', 'like', '%' . $keyword . '%')
-                            ->orWhere('kode', 'like', '%' . $keyword . '%')
-                            ->orWhere('deskripsi', 'like', '%' . $keyword . '%');
+            $query
+                ->when($keyword !== '', function ($q) use ($keyword) {
+                    $escaped = addcslashes($keyword, '%_\\');
+                    $q->where(function ($sub) use ($escaped) {
+                        $sub->where('nama', 'like', '%' . $escaped . '%')
+                            ->orWhere('kode', 'like', '%' . $escaped . '%')
+                            ->orWhere('deskripsi', 'like', '%' . $escaped . '%');
                     });
                 })
-                ->when($request->filled('status_active'), function ($q) use ($request) {
+                ->when($request->filled('status_active') && $request->query('status_active') !== 'all', function ($q) use ($request) {
                     $q->where('status_active', $request->query('status_active'));
-                })
-                ->orderBy('landing', 'desc')
-                ->orderBy('id', 'desc');
+                });
 
             return response()->json([
                 'success' => true,
                 'message' => 'kategori barang berhasil ditemukan',
-                'data' => $query->paginate($limit)
+                'data' => $query->paginate($limit),
             ]);
-
         } catch (Exception $e) {
+            Log::error('Kategori_barangController::index gagal', ['exception' => $e]);
+
             return response()->json([
                 'success' => false,
                 'message' => 'Terjadi kesalahan menghubungkan ke server',

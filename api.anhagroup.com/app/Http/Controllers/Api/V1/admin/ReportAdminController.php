@@ -9,6 +9,18 @@ use Carbon\Carbon;
 
 class ReportAdminController extends Controller
 {
+    private function resolvePerPage(Request $request, int $default = 15, int $max = 100): int
+    {
+        $raw = $request->get('per_page', $request->get('limit', $default));
+        if ($raw === 'all') {
+            return $max;
+        }
+
+        $parsed = (int) $raw;
+
+        return $parsed > 0 ? min($parsed, $max) : $default;
+    }
+
     /**
      * Laporan Penjualan
      */
@@ -17,24 +29,28 @@ class ReportAdminController extends Controller
         $startDate = $request->get('start_date', Carbon::now()->startOfMonth()->toDateString());
         $endDate   = $request->get('end_date', Carbon::now()->toDateString());
         $groupBy   = $request->get('group_by', 'day'); // day | month
+        $perPage   = $this->resolvePerPage($request, 15);
 
         $dateFormat = $groupBy === 'month' ? '%Y-%m' : '%Y-%m-%d';
+        $range = [$startDate . ' 00:00:00', $endDate . ' 23:59:59'];
 
-        // Summary stats
+        // 1 query conditional aggregation menggantikan 2 full scan orders
         $summary = DB::table('orders')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-            ->where('status', '!=', 'cancelled')
-            ->selectRaw('COUNT(*) as total_orders, COALESCE(SUM(total), 0) as total_revenue')
+            ->whereBetween('created_at', $range)
+            ->selectRaw("
+                SUM(CASE WHEN status != 'cancelled' THEN 1 ELSE 0 END) as total_orders,
+                COALESCE(SUM(CASE WHEN status != 'cancelled' THEN total ELSE 0 END), 0) as total_revenue,
+                SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) as cancelled_count
+            ")
             ->first();
 
-        $cancelledCount = DB::table('orders')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-            ->where('status', 'cancelled')
-            ->count();
+        $totalOrders = (int) ($summary->total_orders ?? 0);
+        $totalRevenue = (int) ($summary->total_revenue ?? 0);
+        $cancelledCount = (int) ($summary->cancelled_count ?? 0);
 
         // Chart data (grouped by day/month)
         $chartData = DB::table('orders')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
+            ->whereBetween('created_at', $range)
             ->where('status', '!=', 'cancelled')
             ->selectRaw("DATE_FORMAT(created_at, '$dateFormat') as period, COUNT(*) as orders, COALESCE(SUM(total), 0) as revenue")
             ->groupBy('period')
@@ -44,7 +60,7 @@ class ReportAdminController extends Controller
         // Recent orders table
         $orders = DB::table('orders')
             ->join('users', 'orders.user_id', '=', 'users.id')
-            ->whereBetween('orders.created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
+            ->whereBetween('orders.created_at', $range)
             ->select(
                 'orders.id',
                 'orders.invoice',
@@ -55,22 +71,20 @@ class ReportAdminController extends Controller
                 'users.email as customer_email'
             )
             ->orderBy('orders.created_at', 'desc')
-            ->paginate($request->get('per_page', 15));
+            ->paginate($perPage);
 
         return response()->json([
             'success' => true,
             'data' => [
                 'summary' => [
-                    'total_orders'   => $summary->total_orders ?? 0,
-                    'total_revenue'  => $summary->total_revenue ?? 0,
-                    'avg_order'      => $summary->total_orders > 0
-                        ? round($summary->total_revenue / $summary->total_orders)
-                        : 0,
+                    'total_orders'   => $totalOrders,
+                    'total_revenue'  => $totalRevenue,
+                    'avg_order'      => $totalOrders > 0 ? round($totalRevenue / $totalOrders) : 0,
                     'cancelled'      => $cancelledCount,
                 ],
                 'chart'   => $chartData,
                 'orders'  => $orders,
-            ]
+            ],
         ]);
     }
 
@@ -79,22 +93,31 @@ class ReportAdminController extends Controller
      */
     public function stock(Request $request)
     {
-        $search    = $request->get('search');
-        $threshold = (int) $request->get('threshold', 10);
+        $search    = trim((string) $request->get('search', $request->get('q', '')));
+        $threshold = max(1, (int) $request->get('threshold', 10));
         $category  = $request->get('category');
+        $perPage   = $this->resolvePerPage($request, 20);
 
-        // Summary
-        $total        = DB::table('barangs')->count();
-        $outOfStock   = DB::table('barangs')->where('stock', 0)->count();
-        $lowStock     = DB::table('barangs')->where('stock', '>', 0)->where('stock', '<=', $threshold)->count();
-        $totalStock   = DB::table('barangs')->sum('stock');
+        // 1 query conditional aggregation menggantikan 4 full scan barangs
+        $summary = DB::table('barangs')
+            ->whereNull('deleted_at')
+            ->selectRaw(
+                'COUNT(*) as total_products,
+                SUM(CASE WHEN stock = 0 THEN 1 ELSE 0 END) as out_of_stock,
+                SUM(CASE WHEN stock > 0 AND stock <= ? THEN 1 ELSE 0 END) as low_stock,
+                COALESCE(SUM(stock), 0) as total_stock',
+                [$threshold]
+            )
+            ->first();
 
         // Product list
         $query = DB::table('barangs')
+            ->whereNull('barangs.deleted_at')
             ->leftJoin('kategori_barangs', 'barangs.kode_kategori', '=', 'kategori_barangs.kode')
             ->select(
                 'barangs.id',
                 'barangs.kode_barang',
+                'barangs.barcode',
                 'barangs.nama_barang',
                 'barangs.stock',
                 'barangs.satuan',
@@ -102,30 +125,32 @@ class ReportAdminController extends Controller
             )
             ->orderBy('barangs.stock', 'asc');
 
-        if ($search) {
-            $query->where(function ($q) use ($search) {
-                $q->where('barangs.nama_barang', 'LIKE', "%$search%")
-                  ->orWhere('barangs.kode_barang', 'LIKE', "%$search%");
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where(function ($q) use ($escaped) {
+                $q->where('barangs.nama_barang', 'LIKE', "%{$escaped}%")
+                  ->orWhere('barangs.kode_barang', 'LIKE', "%{$escaped}%")
+                  ->orWhere('barangs.barcode', 'LIKE', "%{$escaped}%");
             });
         }
 
-        if ($category) {
+        if ($category && $category !== 'all') {
             $query->where('barangs.kode_kategori', $category);
         }
 
-        $products = $query->paginate($request->get('per_page', 20));
+        $products = $query->paginate($perPage);
 
         return response()->json([
             'success' => true,
             'data' => [
                 'summary' => [
-                    'total_products' => $total,
-                    'out_of_stock'   => $outOfStock,
-                    'low_stock'      => $lowStock,
-                    'total_stock'    => $totalStock,
+                    'total_products' => (int) ($summary->total_products ?? 0),
+                    'out_of_stock'   => (int) ($summary->out_of_stock ?? 0),
+                    'low_stock'      => (int) ($summary->low_stock ?? 0),
+                    'total_stock'    => (int) ($summary->total_stock ?? 0),
                 ],
                 'products' => $products,
-            ]
+            ],
         ]);
     }
 
@@ -134,19 +159,24 @@ class ReportAdminController extends Controller
      */
     public function customers(Request $request)
     {
-        $search    = $request->get('search');
+        $search    = trim((string) $request->get('search', $request->get('q', '')));
         $startDate = $request->get('start_date');
         $endDate   = $request->get('end_date');
+        $perPage   = $this->resolvePerPage($request, 15);
 
-        // Summary
-        $total = DB::table('users')->where('role', '!=', 'admin')->orWhereNull('role')->count();
-        $thisMonth = DB::table('users')
+        $monthStart = Carbon::now()->startOfMonth()->toDateTimeString();
+        $monthEnd   = Carbon::now()->endOfMonth()->toDateTimeString();
+
+        // 1 query index-friendly menggantikan 2 query (termasuk whereMonth/whereYear yg mematikan index)
+        $userSummary = DB::table('users')
             ->where(function ($q) {
                 $q->where('role', '!=', 'admin')->orWhereNull('role');
             })
-            ->whereMonth('created_at', Carbon::now()->month)
-            ->whereYear('created_at', Carbon::now()->year)
-            ->count();
+            ->selectRaw(
+                'COUNT(*) as total, SUM(CASE WHEN created_at BETWEEN ? AND ? THEN 1 ELSE 0 END) as this_month',
+                [$monthStart, $monthEnd]
+            )
+            ->first();
 
         $activeCustomers = DB::table('users')
             ->join('orders', 'users.id', '=', 'orders.user_id')
@@ -171,18 +201,20 @@ class ReportAdminController extends Controller
                 'users.name',
                 'users.email',
                 'users.phone',
+                'users.role',
                 'users.created_at',
                 DB::raw('COUNT(orders.id) as total_orders'),
                 DB::raw('COALESCE(SUM(orders.total), 0) as total_spent')
             )
-            ->groupBy('users.id', 'users.name', 'users.email', 'users.phone', 'users.created_at')
+            ->groupBy('users.id', 'users.name', 'users.email', 'users.phone', 'users.role', 'users.created_at')
             ->orderBy('total_spent', 'desc');
 
-        if ($search) {
-            $query->where(function ($q) use ($search) {
-                $q->where('users.name', 'LIKE', "%$search%")
-                  ->orWhere('users.email', 'LIKE', "%$search%")
-                  ->orWhere('users.phone', 'LIKE', "%$search%");
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where(function ($q) use ($escaped) {
+                $q->where('users.name', 'LIKE', "%{$escaped}%")
+                  ->orWhere('users.email', 'LIKE', "%{$escaped}%")
+                  ->orWhere('users.phone', 'LIKE', "%{$escaped}%");
             });
         }
 
@@ -190,18 +222,18 @@ class ReportAdminController extends Controller
             $query->whereBetween('users.created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
         }
 
-        $customers = $query->paginate($request->get('per_page', 15));
+        $customers = $query->paginate($perPage);
 
         return response()->json([
             'success' => true,
             'data' => [
                 'summary' => [
-                    'total'         => $total,
-                    'this_month'    => $thisMonth,
-                    'active_30d'    => $activeCustomers,
+                    'total'      => (int) ($userSummary->total ?? 0),
+                    'this_month' => (int) ($userSummary->this_month ?? 0),
+                    'active_30d' => (int) $activeCustomers,
                 ],
                 'customers' => $customers,
-            ]
+            ],
         ]);
     }
 
@@ -213,27 +245,27 @@ class ReportAdminController extends Controller
         $startDate = $request->get('start_date', Carbon::now()->startOfMonth()->toDateString());
         $endDate   = $request->get('end_date', Carbon::now()->toDateString());
         $type      = $request->get('type');
+        $perPage   = $this->resolvePerPage($request, 15);
+        $range     = [$startDate . ' 00:00:00', $endDate . ' 23:59:59'];
 
-        // Summary
-        $totalEarned = DB::table('point_transactions')
-            ->where('type', 'earn')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-            ->sum('amount');
+        // 1 query conditional aggregation menggantikan 3 full scan point_transactions
+        $pointSummary = DB::table('point_transactions')
+            ->whereBetween('created_at', $range)
+            ->selectRaw("
+                COALESCE(SUM(CASE WHEN type = 'earn' THEN amount ELSE 0 END), 0) as total_earned,
+                COALESCE(SUM(CASE WHEN type = 'redeem' THEN amount ELSE 0 END), 0) as total_redeemed,
+                COALESCE(SUM(CASE WHEN type = 'adjustment' THEN amount ELSE 0 END), 0) as total_adjusted
+            ")
+            ->first();
 
-        $totalRedeemed = DB::table('point_transactions')
-            ->where('type', 'redeem')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-            ->sum('amount');
-
-        $totalAdjusted = DB::table('point_transactions')
-            ->where('type', 'adjustment')
-            ->whereBetween('created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
-            ->sum('amount');
+        $totalEarned   = (int) ($pointSummary->total_earned ?? 0);
+        $totalRedeemed = (int) ($pointSummary->total_redeemed ?? 0);
+        $totalAdjusted = (int) ($pointSummary->total_adjusted ?? 0);
 
         // Transactions list
         $query = DB::table('point_transactions')
             ->join('users', 'point_transactions.user_id', '=', 'users.id')
-            ->whereBetween('point_transactions.created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59'])
+            ->whereBetween('point_transactions.created_at', $range)
             ->select(
                 'point_transactions.id',
                 'point_transactions.type',
@@ -250,19 +282,19 @@ class ReportAdminController extends Controller
             $query->where('point_transactions.type', $type);
         }
 
-        $transactions = $query->paginate($request->get('per_page', 15));
+        $transactions = $query->paginate($perPage);
 
         return response()->json([
             'success' => true,
             'data' => [
                 'summary' => [
-                    'total_earned'   => (int) $totalEarned,
-                    'total_redeemed' => (int) abs($totalRedeemed),
-                    'total_adjusted' => (int) $totalAdjusted,
-                    'net_issued'     => (int) ($totalEarned + $totalRedeemed + $totalAdjusted),
+                    'total_earned'   => $totalEarned,
+                    'total_redeemed' => abs($totalRedeemed),
+                    'total_adjusted' => $totalAdjusted,
+                    'net_issued'     => $totalEarned + $totalRedeemed + $totalAdjusted,
                 ],
                 'transactions' => $transactions,
-            ]
+            ],
         ]);
     }
 }

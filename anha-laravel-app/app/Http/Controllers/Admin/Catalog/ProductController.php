@@ -9,7 +9,6 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
 
@@ -55,10 +54,16 @@ class ProductController extends Controller
             $list = $this->api->unwrapList($payload);
 
             return collect($list['rows'])
-                ->map(fn ($row) => [
-                    'id' => $row['id'],
-                    'name' => $row['nama_barang'],
-                ])
+                ->map(function ($row) {
+                    $code = trim((string) data_get($row, 'kode_barang', ''));
+                    $name = (string) data_get($row, 'nama_barang', '');
+
+                    return [
+                        'id' => $row['id'],
+                        'name' => $code !== '' ? "{$name} ({$code})" : $name,
+                        'kode_barang' => $code,
+                    ];
+                })
                 ->values()
                 ->all();
         } catch (ApiException $exception) {
@@ -147,7 +152,7 @@ class ProductController extends Controller
         try {
             $this->api->delete($resource['endpoint'].'/'.$id);
 
-            return redirect($resource['path'])->with('success', $resource['titile'].' berhasil dihapus.');
+            return redirect($resource['path'])->with('success', $resource['title'].' berhasil dihapus.');
         } catch (ApiException $exception) {
             return $this->backForApiException($exception);
         }
@@ -303,7 +308,7 @@ class ProductController extends Controller
     private function categoryOptions(?string $currentCode = null, ?string $currentName = null): array
     {
         try {
-            $rows = $this->api->cachedRows('/kategoribarangs', ['page' => 1, 'limit' => 10000]);
+            $rows = $this->api->cachedRows('/kategoribarangs', ['page' => 1, 'limit' => 200, 'simple' => 1]);
         } catch (ApiException) {
             $rows = [];
         }
@@ -333,7 +338,7 @@ class ProductController extends Controller
     private function unitOptions(?string $currentCode = null, ?string $currentName = null): array
     {
         try {
-            $rows = $this->api->cachedRows('/admin-satuan-barang', ['page' => 1, 'limit' => 10000]);
+            $rows = $this->api->cachedRows('/admin-satuan-barang', ['page' => 1, 'limit' => 200]);
         } catch (ApiException) {
             $rows = [];
         }
@@ -469,7 +474,7 @@ class ProductController extends Controller
             throw new ApiException('URL foto produk tidak valid atau tidak diizinkan.', 422);
         }
 
-        $response = Http::timeout(20)->get($normalized);
+        $response = $this->api->download($normalized, 20);
         if (! $response->successful()) {
             throw new ApiException('Gagal memuat ulang foto produk yang dipertahankan.', 422);
         }

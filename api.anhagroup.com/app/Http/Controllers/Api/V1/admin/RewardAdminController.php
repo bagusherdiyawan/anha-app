@@ -14,18 +14,38 @@ class RewardAdminController extends Controller
     public function index(Request $request)
     {
         try {
-            $limit = $request->input('limit', $request->input('per_page', 15));
-            if ($limit === 'all') {
-                $limit = 1000;
-            }
-            $search = $request->q ?? $request->get('search');
+            $rawLimit = $request->input('limit', $request->input('per_page', 15));
+            $limit = $rawLimit === 'all' ? 100 : min(max((int) $rawLimit, 1), 100);
+            $search = trim((string) ($request->q ?? $request->get('search', '')));
             $type = $request->get('type');
             $status = $request->get('status');
 
-            $query = Reward::with('barang')->orderBy('id', 'desc');
+            $query = Reward::select(
+                'id',
+                'type',
+                'barang_id',
+                'name',
+                'description',
+                'image',
+                'points_required',
+                'stock',
+                'discount_value',
+                'discount_type',
+                'max_discount',
+                'is_active',
+                'starts_at',
+                'ends_at',
+                'created_at'
+            )
+                ->with([
+                    'barang:id,nama_barang,deskripsi',
+                    'barang.fotos:id,id_barang,url_foto_barang',
+                ])
+                ->orderBy('id', 'desc');
 
-            if ($search) {
-                $query->where('name', 'LIKE', "%{$search}%");
+            if ($search !== '') {
+                $escaped = addcslashes($search, '%_\\');
+                $query->where('name', 'LIKE', "%{$escaped}%");
             }
 
             if ($type && $type !== 'all') {
@@ -36,7 +56,7 @@ class RewardAdminController extends Controller
                 $query->where('is_active', $status);
             }
 
-            $rewards = $query->paginate((int) $limit);
+            $rewards = $query->paginate($limit);
 
             $rewards->getCollection()->transform(function ($reward) {
                 $reward->name = $reward->resolvedName();
@@ -47,13 +67,13 @@ class RewardAdminController extends Controller
 
             return response()->json([
                 'success' => true,
-                'data' => $rewards
+                'data' => $rewards,
             ]);
         } catch (\Exception $e) {
             Log::error('RewardAdminController::index gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal mengambil data program reward'
+                'message' => 'Gagal mengambil data program reward',
             ], 500);
         }
     }
@@ -73,17 +93,20 @@ class RewardAdminController extends Controller
                 'discount_type' => 'nullable|in:fixed,percentage',
                 'max_discount' => 'nullable|numeric|min:0',
                 'is_active' => 'boolean',
+                'starts_at' => 'nullable|date',
+                'ends_at' => 'nullable|date|after_or_equal:starts_at',
             ]);
 
             if ($validator->fails()) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Validasi gagal',
-                    'errors' => $validator->errors()
+                    'errors' => $validator->errors(),
                 ], 422);
             }
 
-            $data = $request->except('image');
+            $data = $validator->validated();
+            unset($data['image']);
 
             if ($data['type'] === 'physical_item') {
                 $data['name'] = null;
@@ -97,7 +120,7 @@ class RewardAdminController extends Controller
             }
 
             $reward = Reward::create($data);
-            $reward->load('barang');
+            $reward->load(['barang:id,nama_barang,deskripsi', 'barang.fotos:id,id_barang,url_foto_barang']);
 
             $reward->name = $reward->resolvedName();
             $reward->description = $reward->resolvedDescription();
@@ -106,13 +129,13 @@ class RewardAdminController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Reward berhasil ditambahkan',
-                'data' => $reward
+                'data' => $reward,
             ], 201);
         } catch (\Exception $e) {
             Log::error('RewardAdminController::store gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal menambahkan reward'
+                'message' => 'Gagal menambahkan reward',
             ], 500);
         }
     }
@@ -120,12 +143,12 @@ class RewardAdminController extends Controller
     public function show($id)
     {
         try {
-            $reward = Reward::with('barang')->find($id);
+            $reward = Reward::with(['barang:id,nama_barang,deskripsi', 'barang.fotos:id,id_barang,url_foto_barang'])->find($id);
 
             if (!$reward) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Data reward tidak ditemukan'
+                    'message' => 'Data reward tidak ditemukan',
                 ], 404);
             }
 
@@ -135,13 +158,13 @@ class RewardAdminController extends Controller
 
             return response()->json([
                 'success' => true,
-                'data' => $reward
+                'data' => $reward,
             ]);
         } catch (\Exception $e) {
             Log::error('RewardAdminController::show gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal mengambil detail reward'
+                'message' => 'Gagal mengambil detail reward',
             ], 500);
         }
     }
@@ -154,7 +177,7 @@ class RewardAdminController extends Controller
             if (!$reward) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Data reward tidak ditemukan'
+                    'message' => 'Data reward tidak ditemukan',
                 ], 404);
             }
 
@@ -170,27 +193,28 @@ class RewardAdminController extends Controller
                 'discount_type' => 'nullable|in:fixed,percentage',
                 'max_discount' => 'nullable|numeric|min:0',
                 'is_active' => 'boolean',
+                'starts_at' => 'nullable|date',
+                'ends_at' => 'nullable|date|after_or_equal:starts_at',
             ]);
 
             if ($validator->fails()) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Validasi gagal',
-                    'errors' => $validator->errors()
+                    'errors' => $validator->errors(),
                 ], 422);
             }
 
-            $data = $request->except('image', '_method');
+            $data = $validator->validated();
+            unset($data['image']);
 
             if ($request->hasFile('image')) {
-                // Delete old image
                 if ($reward->image && Storage::disk('public')->exists($reward->image)) {
                     Storage::disk('public')->delete($reward->image);
                 }
                 $data['image'] = $request->file('image')->store('photos_reward', 'public');
             }
 
-            // Provide default null for discount related fields if not provided or type changed
             if ($data['type'] === 'physical_item') {
                 $data['discount_value'] = null;
                 $data['discount_type'] = null;
@@ -202,7 +226,7 @@ class RewardAdminController extends Controller
             }
 
             $reward->update($data);
-            $reward->load('barang');
+            $reward->load(['barang:id,nama_barang,deskripsi', 'barang.fotos:id,id_barang,url_foto_barang']);
 
             $reward->name = $reward->resolvedName();
             $reward->description = $reward->resolvedDescription();
@@ -211,13 +235,13 @@ class RewardAdminController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Reward berhasil diperbarui',
-                'data' => $reward
+                'data' => $reward,
             ]);
         } catch (\Exception $e) {
             Log::error('RewardAdminController::update gagal', ['exception' => $e]);
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal memperbarui reward'
+                'message' => 'Gagal memperbarui reward',
             ], 500);
         }
     }

@@ -12,30 +12,28 @@ use App\Models\OrderItem;
 use App\Models\SystemConfig;
 use App\Models\Voucher;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
-use Exception;
+use DomainException;
+use Throwable;
 
 class CheckoutController extends Controller
 {
-    private function syncCartPrices(Request $request)
+    private function priceRelationForRole(?string $role): string
     {
-        $keranjangs = Keranjang::with(['barang.hargaRitel', 'barang.hargaGrosir'])
-            ->where('user_id', $request->user()->id)
-            ->get();
+        return $role === 'grosir'
+            ? 'barang.hargaGrosir:id,id_barang,harga,is_active'
+            : 'barang.hargaRitel:id,id_barang,harga,is_active';
+    }
 
-        $role = $request->user()->role;
-
+    private function syncLoadedCartPrices($keranjangs, ?string $role): void
+    {
         foreach ($keranjangs as $item) {
-            $latestPrice = null;
-            if ($role == 'grosir' && $item->barang->hargaGrosir?->is_active) {
-                $latestPrice = $item->barang->hargaGrosir->harga;
-            } elseif ($role == 'ritel' && $item->barang->hargaRitel?->is_active) {
-                $latestPrice = $item->barang->hargaRitel->harga;
-            }
+            $latestPrice = $item->barang?->activePriceForRole($role);
 
-            if ($latestPrice !== null && $item->harga != $latestPrice) {
+            if ($latestPrice !== null && (int) $item->harga !== (int) $latestPrice) {
                 $item->harga = $latestPrice;
                 $item->subtotal = $latestPrice * $item->qty;
                 $item->save();
@@ -43,14 +41,19 @@ class CheckoutController extends Controller
         }
     }
 
+    private function ordersHasShippingCostColumn(): bool
+    {
+        return (bool) Cache::remember('schema:orders:has_shipping_cost', 3600, fn () => Schema::hasColumn('orders', 'shipping_cost'));
+    }
+
     /**
      * Cari voucher milik user berdasarkan kode, validasi status & minimum belanja.
-     * Melempar Exception dengan pesan yang jelas kalau tidak valid.
+     * Melempar DomainException dengan pesan yang jelas kalau tidak valid.
      */
     private function resolveVoucher(Request $request, int $subtotal, bool $forUpdate = false): ?Voucher
     {
-        $code = $request->voucher_code;
-        if (empty($code)) {
+        $code = trim((string) $request->voucher_code);
+        if ($code === '') {
             return null;
         }
 
@@ -64,15 +67,15 @@ class CheckoutController extends Controller
         $voucher = $query->first();
 
         if (!$voucher || $voucher->is_used) {
-            throw new Exception('Voucher tidak ditemukan atau sudah digunakan.');
+            throw new DomainException('Voucher tidak ditemukan atau sudah digunakan.');
         }
 
         if ($voucher->expires_at && $voucher->expires_at->isPast()) {
-            throw new Exception('Voucher sudah kedaluwarsa.');
+            throw new DomainException('Voucher sudah kedaluwarsa.');
         }
 
         if ($subtotal < $voucher->min_purchase) {
-            throw new Exception('Belanja belum memenuhi minimum Rp' . number_format($voucher->min_purchase, 0, ',', '.') . ' untuk voucher ini.');
+            throw new DomainException('Belanja belum memenuhi minimum Rp' . number_format($voucher->min_purchase, 0, ',', '.') . ' untuk voucher ini.');
         }
 
         return $voucher;
@@ -93,26 +96,31 @@ class CheckoutController extends Controller
 
     public function ctrl_checkout_pre(Request $request)
     {
-        $this->syncCartPrices($request);
+        $role = $request->user()->role;
 
-        $keranjang = Keranjang::select('id', 'barang_id', 'qty', 'harga', 'subtotal')
+        $keranjang = Keranjang::select('id', 'user_id', 'barang_id', 'qty', 'harga', 'subtotal')
             ->with([
                 'barang:id,nama_barang,kode_barang,satuan,deskripsi,rating',
                 'barang.satuanBarang' => fn ($q) => $q->withTrashed()->select('id', 'nama'),
+                $this->priceRelationForRole($role),
             ])
             ->where('user_id', $request->user()->id)
             ->get();
+
+        $this->syncLoadedCartPrices($keranjang, $role);
 
         foreach ($keranjang as $item) {
             if ($item->barang) {
                 $satuanNama = $item->barang->resolvedSatuanName();
                 $item->barang->setAttribute('satuan_nama', $satuanNama);
                 $item->barang->setAttribute('satuan', $satuanNama);
+                $item->barang->makeHidden(['hargaRitel', 'hargaGrosir']);
             }
         }
 
-        $subtotal_all = $keranjang->sum('subtotal');
-        $total_point = $keranjang->count() > 0 ? intval($subtotal_all / SystemConfig::points_rate_per_point()) : 0;
+        $subtotal_all = (int) $keranjang->sum('subtotal');
+        $pointsRate = (int) SystemConfig::points_rate_per_point();
+        $total_point = ($keranjang->count() > 0 && $pointsRate > 0) ? intdiv($subtotal_all, $pointsRate) : 0;
         $minimumPurchase = (int) SystemConfig::get('minimum_purchase_amount', 0);
         $shipping = $this->resolveShippingConfig();
 
@@ -124,7 +132,7 @@ class CheckoutController extends Controller
             try {
                 $voucher = $this->resolveVoucher($request, $subtotal_all);
                 $discount = $voucher ? (int) $voucher->calculateDiscount($subtotal_all) : 0;
-            } catch (Exception $e) {
+            } catch (DomainException $e) {
                 $voucherValid = false;
                 $voucherError = $e->getMessage();
             }
@@ -155,123 +163,146 @@ class CheckoutController extends Controller
 
     public function ctrl_checkout(Request $request)
     {
-        DB::beginTransaction();
+        $userId = $request->user()->id;
+        $role = $request->user()->role;
 
         try {
-            $this->syncCartPrices($request);
+            $order = DB::transaction(function () use ($request, $userId, $role) {
+                // Kunci baris keranjang user agar request checkout ganda tidak membuat 2 order
+                $keranjang = Keranjang::select('id', 'user_id', 'barang_id', 'qty', 'harga', 'subtotal')
+                    ->with([
+                        'barang:id,nama_barang,kode_barang,satuan,stock,is_available',
+                        $this->priceRelationForRole($role),
+                    ])
+                    ->where('user_id', $userId)
+                    ->orderBy('barang_id')
+                    ->lockForUpdate()
+                    ->get();
 
-            $keranjang = Keranjang::with('barang')->where('user_id', $request->user()->id)->get();
-
-            if ($keranjang->count() == 0) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Keranjang kosong',
-                ], 400);
-            }
-
-            $subtotal_all = $keranjang->sum('subtotal');
-            $total_point = $keranjang->count() > 0 ? intval($subtotal_all / SystemConfig::points_rate_per_point()) : 0;
-
-            $minimumPurchase = (int) SystemConfig::get('minimum_purchase_amount', 0);
-            if ($minimumPurchase > 0 && $subtotal_all < $minimumPurchase) {
-                throw new Exception('Minimal belanja Rp' . number_format($minimumPurchase, 0, ',', '.') . ' untuk bisa checkout.');
-            }
-
-            $voucher = $this->resolveVoucher($request, $subtotal_all, true);
-            $discount = $voucher ? $voucher->calculateDiscount($subtotal_all) : 0;
-
-            $alamatId = $request->alamat ?: Order::alamatDefault($request);
-            if (!$alamatId) {
-                throw new Exception('Alamat pengiriman belum dipilih. Silakan tambahkan alamat terlebih dahulu.');
-            }
-
-            $alamat = Alamat::where('id', $alamatId)->where('user_id', auth()->id())->first();
-            if (!$alamat) {
-                throw new Exception('Alamat pengiriman tidak valid.');
-            }
-
-            foreach ($keranjang as $item) {
-                $isActive = false;
-                if ($request->user()->role == 'grosir' && $item->barang->hargaGrosir) {
-                    $isActive = $item->barang->hargaGrosir->is_active;
-                } elseif ($request->user()->role == 'ritel' && $item->barang->hargaRitel) {
-                    $isActive = $item->barang->hargaRitel->is_active;
+                if ($keranjang->isEmpty()) {
+                    throw new DomainException('Keranjang kosong');
                 }
 
-                if (!$isActive) {
-                    throw new Exception("Barang {$item->barang->nama_barang} tidak aktif atau stok habis. Silakan hapus dari keranjang.");
+                $this->syncLoadedCartPrices($keranjang, $role);
+
+                $subtotal_all = (int) $keranjang->sum('subtotal');
+                $pointsRate = (int) SystemConfig::points_rate_per_point();
+                $total_point = $pointsRate > 0 ? intdiv($subtotal_all, $pointsRate) : 0;
+
+                $minimumPurchase = (int) SystemConfig::get('minimum_purchase_amount', 0);
+                if ($minimumPurchase > 0 && $subtotal_all < $minimumPurchase) {
+                    throw new DomainException('Minimal belanja Rp' . number_format($minimumPurchase, 0, ',', '.') . ' untuk bisa checkout.');
                 }
-            }
 
-            // Kunci baris barang & cek ketersediaan + stok sebelum membuat order
-            foreach ($keranjang as $item) {
-                $barang = Barang::where('id', $item->barang_id)->lockForUpdate()->first();
-                if (!$barang || !$barang->is_available) {
-                    throw new Exception("Barang {$item->barang->nama_barang} sedang dinonaktifkan oleh toko.");
+                $voucher = $this->resolveVoucher($request, $subtotal_all, true);
+                $discount = $voucher ? (int) $voucher->calculateDiscount($subtotal_all) : 0;
+
+                $alamatId = $request->alamat ?: Order::alamatDefault($request);
+                if (!$alamatId) {
+                    throw new DomainException('Alamat pengiriman belum dipilih. Silakan tambahkan alamat terlebih dahulu.');
                 }
-                if ($barang->stock < $item->qty) {
-                    throw new Exception("Stok {$item->barang->nama_barang} tidak mencukupi.");
+
+                $alamat = Alamat::select('id', 'user_id')->where('id', $alamatId)->where('user_id', $userId)->first();
+                if (!$alamat) {
+                    throw new DomainException('Alamat pengiriman tidak valid.');
                 }
-            }
 
-            $shipping = $this->resolveShippingConfig();
-            $shippingCost = $shipping['shipping_cost'];
-            $grandTotal = max(0, $subtotal_all - $discount) + $shippingCost;
+                foreach ($keranjang as $item) {
+                    if (!$item->barang || $item->barang->activePriceForRole($role) === null) {
+                        $nama = $item->barang?->nama_barang ?? ('#' . $item->barang_id);
+                        throw new DomainException("Barang {$nama} tidak aktif atau stok habis. Silakan hapus dari keranjang.");
+                    }
+                }
 
-            $orderPayload = [
-                'user_id' => auth()->id(),
-                'invoice' => 'INV-' . time() . rand(100, 999),
-                'total' => $grandTotal,
-                'status' => 'pending',
-                'alamat_pengiriman' => $alamat->id,
-                'estimated_points' => $total_point,
-                'metode_pembayaran_id' => 1,
-                'voucher_id' => $voucher?->id,
-                'discount_amount' => $discount,
-            ];
+                // Kunci baris barang secara berurutan (barang_id ASC) untuk cegah deadlock & overselling
+                $lockedBarangs = Barang::select('id', 'nama_barang', 'stock', 'is_available')
+                    ->whereIn('id', $keranjang->pluck('barang_id')->all())
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
 
-            if (Schema::hasColumn('orders', 'shipping_cost')) {
-                $orderPayload['shipping_cost'] = $shippingCost;
-            }
+                foreach ($keranjang as $item) {
+                    $barang = $lockedBarangs->get($item->barang_id);
+                    if (!$barang || !$barang->is_available) {
+                        $nama = $item->barang?->nama_barang ?? ('#' . $item->barang_id);
+                        throw new DomainException("Barang {$nama} sedang dinonaktifkan oleh toko.");
+                    }
+                    if ($barang->stock < $item->qty) {
+                        throw new DomainException("Stok {$barang->nama_barang} tidak mencukupi.");
+                    }
+                }
 
-            $order = Order::create($orderPayload);
+                $shipping = $this->resolveShippingConfig();
+                $shippingCost = $shipping['shipping_cost'];
+                $grandTotal = max(0, $subtotal_all - $discount) + $shippingCost;
 
-            foreach ($keranjang as $item) {
-                OrderItem::create([
-                    'order_id' => $order->id,
-                    'barang_id' => $item->barang_id,
-                    'qty' => $item->qty,
-                    'harga' => $item->harga,
-                    'subtotal' => $item->subtotal,
-                ]);
+                $orderPayload = [
+                    'user_id' => $userId,
+                    'invoice' => 'INV-' . time() . random_int(100, 999),
+                    'total' => $grandTotal,
+                    'status' => 'pending',
+                    'alamat_pengiriman' => $alamat->id,
+                    'estimated_points' => $total_point,
+                    'metode_pembayaran_id' => 1,
+                    'voucher_id' => $voucher?->id,
+                    'discount_amount' => $discount,
+                ];
 
-                Barang::where('id', $item->barang_id)->decrement('stock', $item->qty);
-            }
+                if ($this->ordersHasShippingCostColumn()) {
+                    $orderPayload['shipping_cost'] = $shippingCost;
+                }
 
-            if ($voucher) {
-                $voucher->update([
-                    'is_used' => true,
-                    'used_at' => now(),
-                    'used_in_order_id' => $order->id,
-                ]);
-            }
+                $order = Order::create($orderPayload);
 
-            // Mail::to($request->user()->email)->send(new NotifCheckout($request->user(), $order, $keranjang));
+                foreach ($keranjang as $item) {
+                    OrderItem::create([
+                        'order_id' => $order->id,
+                        'barang_id' => $item->barang_id,
+                        'qty' => $item->qty,
+                        'harga' => $item->harga,
+                        'subtotal' => $item->subtotal,
+                    ]);
 
-            Keranjang::where('user_id', auth()->id())->delete();
+                    Barang::where('id', $item->barang_id)->decrement('stock', $item->qty);
+                }
 
-            DB::commit();
+                if ($voucher) {
+                    $voucher->update([
+                        'is_used' => true,
+                        'used_at' => now(),
+                        'used_in_order_id' => $order->id,
+                    ]);
+                }
 
-            $order->load(['orderItems.barang', 'alamat_pengiriman']);
+                Keranjang::where('user_id', $userId)->delete();
+
+                return $order;
+            });
+
+            $order->load([
+                'orderItems:id,order_id,barang_id,qty,harga,subtotal',
+                'orderItems.barang:id,nama_barang,kode_barang,satuan,stock,is_available',
+                'alamat_pengiriman:id,label,recipient_name,phone,address,district,city,province,postal_code,notes',
+            ]);
 
             return response()->json([
                 'success' => true,
                 'message' => 'Checkout berhasil!',
                 'data' => $order,
             ]);
-        } catch (Exception $e) {
-            DB::rollBack();
-            return response()->json(['message' => 'Checkout gagal: ' . $e->getMessage()], 400);
+        } catch (DomainException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Checkout gagal: ' . $e->getMessage(),
+            ], 400);
+        } catch (Throwable $e) {
+            Log::error('CheckoutController::ctrl_checkout gagal', ['exception' => $e, 'user_id' => $userId]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Terjadi kesalahan saat memproses checkout. Silakan coba lagi.',
+            ], 500);
         }
     }
 }

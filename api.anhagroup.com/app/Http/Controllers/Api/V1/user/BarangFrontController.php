@@ -21,6 +21,10 @@ class BarangFrontController extends Controller
     {
         $this->tglNow = date('Y-m-d');
     }
+    private function getHargaColumn($role): string
+    {
+        return $role === 'grosir' ? 'barangs_hrg_grosir.harga' : 'barangs_hrg_ritel.harga';
+    }
     private function getKolHarga($role)
     {
         if ($role == 'ritel') {
@@ -31,7 +35,7 @@ class BarangFrontController extends Controller
     }
     private function validasi_role($role)
     {
-        if (empty($role)) {
+        if (empty($role) || !in_array($role, ['ritel', 'grosir'], true)) {
             return $this->errorResponse(
                 'Role tidak ditemukan',
                 404
@@ -84,7 +88,6 @@ class BarangFrontController extends Controller
             'rating as quality_rating',
             'stock',
             'is_available',
-            DB::raw('(select url_foto_barang from barangs_foto where id_barang = barangs.id limit 1) as primary_image_url'),
             'kode_kategori',
         )->with([
             'category:id,kode,nama as name',
@@ -106,15 +109,16 @@ class BarangFrontController extends Controller
 
         try {
             $barang = $this->baseProductQuery($role)
+                ->orderBy('barangs.id', 'desc')
                 ->limit(10)
-                ->orderBy('barangs.id', 'desc');
+                ->get();
 
-            if ($barang->exists()) {
-                $barang = $barang->get();
-
+            if ($barang->isNotEmpty()) {
                 return [
                     'data' => $barang->map(function ($item) {
                         $satuanNama = $item->resolvedSatuanName();
+                        $fotos = $item->fotoUrls();
+                        $primary = $fotos[0] ?? null;
 
                         return [
                             'id' => $item->id,
@@ -128,16 +132,16 @@ class BarangFrontController extends Controller
                                 'id' => $item->category?->id,
                                 'name' => $item->category?->name,
                             ],
-                            'primary_image_url' => $item->primary_image_url,
-                            'images' => $item->primary_image_url,
-                            'fotos' => $item->fotoUrls(),
+                            'primary_image_url' => $primary,
+                            'images' => $primary,
+                            'fotos' => $fotos,
                             'retail_price' => (int) $item->harga,
                             'price' => (int) $item->harga,
                             'stock' => (int) $item->stock,
                             'is_available' => (bool) $item->is_available && (int) $item->stock > 0,
                             'quality_rating' => (int) $item->quality_rating,
                         ];
-                    })
+                    }),
                 ];
             } else {
                 return $this->errorResponse(
@@ -162,11 +166,14 @@ class BarangFrontController extends Controller
 
         try {
             $barang = $this->baseProductQuery($role)
-                ->where(['barangs.id' => $id]);
+                ->where(['barangs.id' => $id])
+                ->first();
 
-            if ($barang->exists()) {
-                $barang = $barang->first();
+            if ($barang) {
                 $satuanNama = $barang->resolvedSatuanName();
+                $fotos = $barang->fotoUrls();
+                $primary = $fotos[0] ?? null;
+                $images = $barang->fotos->map(fn ($f) => ['foto_url' => $f->url_foto_barang])->values();
 
                 return [
                     'data' => [
@@ -181,15 +188,15 @@ class BarangFrontController extends Controller
                             'id' => $barang->category?->id,
                             'name' => $barang->category?->name ?? $barang->category?->nama,
                         ],
-                        'primary_image_url' => $barang->primary_image_url,
-                        'images' => BarangFoto::getFotoByIdBarang($id),
-                        'fotos' => $barang->fotoUrls(),
+                        'primary_image_url' => $primary,
+                        'images' => $images,
+                        'fotos' => $fotos,
                         'retail_price' => (int) $barang->harga,
                         'price' => (int) $barang->harga,
                         'stock' => (int) $barang->stock,
                         'is_available' => (bool) $barang->is_available && (int) $barang->stock > 0,
                         'quality_rating' => (int) $barang->quality_rating,
-                    ]
+                    ],
                 ];
             } else {
                 return $this->errorResponse(
@@ -218,32 +225,30 @@ class BarangFrontController extends Controller
             return $validasi;
         }
 
-        $kolharga = $this->getKolHarga($role);
+        $hargaColumn = $this->getHargaColumn($role);
 
         try {
             $barang = $this->baseProductQuery($role);
 
-            $kategoriModel = Kategori_barang::where('id', $id)
+            $kategoriModel = Kategori_barang::select('id', 'kode')
+                ->where('id', $id)
                 ->orWhere('kode', $id)
-                ->orWhere('nama', 'like', "%{$id}%")
+                ->orWhere('nama', 'like', '%' . addcslashes((string) $id, '%_\\') . '%')
                 ->first();
             $kodeKategori = $kategoriModel?->kode ?? $id;
             $barang = $barang->where('barangs.kode_kategori', $kodeKategori);
 
             if ($hargaup == '1') {
-                $barang = $barang->orderBy($kolharga, 'asc');
+                $barang = $barang->orderBy($hargaColumn, 'asc');
             } else if ($hargadown == '1') {
-                $barang = $barang->orderBy($kolharga, 'desc');
+                $barang = $barang->orderBy($hargaColumn, 'desc');
             } else if ($terlaris == '1') {
-                $barang = $barang->orderBy('id', 'desc');
+                $barang = $barang->orderBy('barangs.id', 'desc');
             } else if ($semua == '1') {
                 $barang = $barang;
             }
 
-            $limit = (int) $request->query('limit', $request->query('per_page', 100));
-            if ($limit <= 0 || $limit > 250) {
-                $limit = 100;
-            }
+            $limit = min(max((int) $request->query('limit', $request->query('per_page', 50)), 1), 100);
 
             if ($stokready == '1') {
                 $barang = $barang->where('barangs.stock', '>', 0);
@@ -258,26 +263,56 @@ class BarangFrontController extends Controller
             );
         }
     }
-    public function showByBarcode($code)
+    public function showByBarcode(Request $request, $code)
     {
+        $role = $request->user()->role;
+        $validasi = $this->validasi_role($role);
+        if ($validasi) {
+            return $validasi;
+        }
+
         try {
-            $barang = Barang::with([
-                'hargaRitel',
-                'hargaGrosir',
+            $priceRel = $role === 'grosir'
+                ? 'hargaGrosir:id,id_barang,harga,is_active'
+                : 'hargaRitel:id,id_barang,harga,is_active';
+
+            $barang = Barang::select(
+                'id',
+                'nama_barang',
+                'kode_barang',
+                'barcode',
+                'satuan',
+                'deskripsi',
+                'kode_kategori',
+                'rating',
+                'stock',
+                'is_available'
+            )->with([
+                $priceRel,
                 'satuanBarang' => fn ($q) => $q->withTrashed()->select('id', 'nama'),
                 'fotos:id,id_barang,url_foto_barang',
             ])
-                ->where('barcode', $code)
+                ->where(function ($q) use ($code) {
+                    $q->where('barcode', $code)
+                        ->orWhere('kode_barang', $code);
+                })
                 ->where('is_available', 1)
                 ->first();
 
-            if ($barang) {
+            $activePrice = $barang?->activePriceForRole($role);
+
+            if ($barang && $activePrice !== null) {
                 $satuanNama = $barang->resolvedSatuanName();
                 $barang->setAttribute('satuan_nama', $satuanNama);
                 $barang->setAttribute('satuan', $satuanNama);
+                $barang->setAttribute('harga', $activePrice);
+                $barang->setAttribute('price', $activePrice);
+                $barang->makeHidden(['hargaRitel', 'hargaGrosir']);
+
+                $fotos = $barang->fotos->map(fn ($f) => ['foto_url' => $f->url_foto_barang])->values();
 
                 return $this->successResponse(
-                    ['barang' => $barang, 'foto' => BarangFoto::getFotoByIdBarang($barang->id)],
+                    ['barang' => $barang, 'foto' => $fotos],
                     'Barang berdasarkan barcode berhasil ditemukan'
                 );
             } else {
@@ -296,8 +331,8 @@ class BarangFrontController extends Controller
     public function search(Request $request)
     {
         try {
-            $keyword = $request->query('q');
-            $kodebarang = $request->query('cb');
+            $keyword = trim((string) $request->query('q', ''));
+            $kodebarang = trim((string) $request->query('cb', ''));
             $role = $request->user()->role;
 
             $validasi = $this->validasi_role($role);
@@ -307,23 +342,23 @@ class BarangFrontController extends Controller
 
             $barangs = $this->baseProductQuery($role);
 
-            if (!empty($keyword)) {
-                $barangs = $barangs->where(function ($q) use ($keyword) {
-                    $q->where('nama_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('kode_barang', 'like', '%' . $keyword . '%')
-                        ->orWhere('barcode', 'like', '%' . $keyword . '%');
+            if ($keyword !== '') {
+                $escaped = addcslashes($keyword, '%_\\');
+                $barangs = $barangs->where(function ($q) use ($escaped) {
+                    $q->where('barangs.nama_barang', 'like', '%' . $escaped . '%')
+                        ->orWhere('barangs.kode_barang', 'like', '%' . $escaped . '%')
+                        ->orWhere('barangs.barcode', 'like', '%' . $escaped . '%');
                 });
             }
-            if (!empty($kodebarang)) {
-                $barangs = $barangs->where('kode_barang', $kodebarang);
+            if ($kodebarang !== '') {
+                $barangs = $barangs->where('barangs.kode_barang', $kodebarang);
             }
 
-            $barangs = $barangs->orderBy('nama_barang', 'asc');
+            $limit = min(max((int) $request->query('limit', $request->query('per_page', 10)), 1), 100);
+            $paginated = $barangs->orderBy('barangs.nama_barang', 'asc')->paginate($limit);
 
-            if ($barangs->exists()) {
-                return BarangResource::collection(
-                    $barangs->paginate(10)
-                );
+            if ($paginated->isNotEmpty()) {
+                return BarangResource::collection($paginated);
             } else {
                 return $this->errorResponse(
                     'Barang gagal ditemukan',

@@ -2,12 +2,15 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\Request;
+use App\Services\ApiClient;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 
 class PageController extends Controller
 {
+    public function __construct(private readonly ApiClient $api)
+    {
+    }
+
     /**
      * Tampilkan landing page utama.
      */
@@ -15,11 +18,9 @@ class PageController extends Controller
     {
         $contact = Cache::remember('landing_contact_info', 600, function () {
             try {
-                $res = Http::acceptJson()
-                    ->timeout(5)
-                    ->get(rtrim(config('anha.api_base_url'), '/').'/contact-info');
+                $payload = $this->api->get('/contact-info');
 
-                return $res->successful() ? (array) data_get($res->json(), 'data', []) : null;
+                return (array) data_get($payload, 'data', []);
             } catch (\Throwable $e) {
                 return null;
             }

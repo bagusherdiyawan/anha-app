@@ -42,10 +42,13 @@ class SystemConfigAdminController extends Controller
             });
         }
 
+        $perPage = min(max((int) ($request->per_page ?? 10), 1), 100);
+
         $configs = $query
+            ->select('id', 'key', 'value', 'type', 'group', 'description', 'updated_at')
             ->orderBy('group')
             ->orderBy('key')
-            ->paginate($request->per_page ?? 10)
+            ->paginate($perPage)
             ->appends($request->query());
 
         return SystemConfigResource::collection($configs);
@@ -204,14 +207,23 @@ class SystemConfigAdminController extends Controller
     }
 
     /**
-     * Bulk update config
+     * Bulk update config (hanya key yang sudah terdaftar di system_configs)
      */
     public function bulkUpdate(
         Request $request
     ): JsonResponse {
-        $configs = $request->all();
+        $existingKeys = SystemConfigAdmin::pluck('key')->all();
+        $configs = $request->except(['_token', '_method', 'group']);
 
         foreach ($configs as $key => $value) {
+            if (!is_string($key) || !preg_match('/^[a-z0-9_.-]+$/i', $key)) {
+                continue;
+            }
+
+            if (!in_array($key, $existingKeys, true)) {
+                continue;
+            }
+
             SystemConfigAdmin::set(
                 $key,
                 $value
@@ -220,7 +232,7 @@ class SystemConfigAdminController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'System config berhasil diperbarui'
+            'message' => 'System config berhasil diperbarui',
         ]);
     }
 
@@ -230,13 +242,11 @@ class SystemConfigAdminController extends Controller
     public function clearCache(): JsonResponse
     {
         Artisan::call('cache:clear');
-        Artisan::call('config:clear');
         Artisan::call('view:clear');
-        Artisan::call('route:clear');
 
         return response()->json([
             'success' => true,
-            'message' => 'Cache berhasil dibersihkan'
+            'message' => 'Cache berhasil dibersihkan',
         ]);
     }
 }

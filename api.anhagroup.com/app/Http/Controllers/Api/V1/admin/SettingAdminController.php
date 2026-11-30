@@ -84,8 +84,11 @@ class SettingAdminController extends Controller
             });
         }
 
+        $perPage = min(max((int) ($request->per_page ?? 10), 1), 100);
+
         $admins = $query
-            ->paginate($request->per_page ?? 10)
+            ->select('id', 'name', 'email', 'phone', 'address', 'role', 'photo_url', 'email_verified_at', 'is_active', 'created_at', 'updated_at')
+            ->paginate($perPage)
             ->appends($request->query());
 
         return UserResource::collection($admins);
@@ -113,12 +116,13 @@ class SettingAdminController extends Controller
             'password' => Hash::make(
                 $validated['password']
             ),
+            'is_active' => true,
         ]);
 
         return response()->json([
             'success' => true,
             'message' => 'Admin berhasil ditambahkan',
-            'data' => new UserResource($admin)
+            'data' => new UserResource($admin),
         ], 201);
     }
 
@@ -127,12 +131,12 @@ class SettingAdminController extends Controller
      */
     public function toggleAdmin(string $id): JsonResponse
     {
-        $user = User::find($id);
+        $user = User::where('role', 'admin')->find($id);
 
         if (!$user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Admin tidak ditemukan'
+                'message' => 'Admin tidak ditemukan',
             ], 404);
         }
 
@@ -140,18 +144,24 @@ class SettingAdminController extends Controller
         if ($user->id === auth()->id()) {
             return response()->json([
                 'success' => false,
-                'message' => 'Tidak bisa menonaktifkan akun sendiri'
+                'message' => 'Tidak bisa menonaktifkan akun sendiri',
             ], 422);
         }
 
+        $newActive = !$user->is_active;
         $user->update([
-            'is_active' => !$user->is_active
+            'is_active' => $newActive,
         ]);
+
+        // Cabut seluruh token jika admin dinonaktifkan
+        if (!$newActive) {
+            $user->tokens()->delete();
+        }
 
         return response()->json([
             'success' => true,
             'message' => 'Status admin berhasil diperbarui',
-            'data' => new UserResource($user->fresh())
+            'data' => new UserResource($user->fresh()),
         ]);
     }
 
@@ -161,12 +171,12 @@ class SettingAdminController extends Controller
     public function deleteAdmin(
         string $id
     ): JsonResponse {
-        $user = User::find($id);
+        $user = User::where('role', 'admin')->find($id);
 
         if (!$user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Admin tidak ditemukan'
+                'message' => 'Admin tidak ditemukan',
             ], 404);
         }
 
@@ -174,15 +184,16 @@ class SettingAdminController extends Controller
         if ($user->id === auth()->id()) {
             return response()->json([
                 'success' => false,
-                'message' => 'Tidak bisa menghapus akun sendiri'
+                'message' => 'Tidak bisa menghapus akun sendiri',
             ], 422);
         }
 
+        $user->tokens()->delete();
         $user->delete();
 
         return response()->json([
             'success' => true,
-            'message' => 'Admin berhasil dihapus'
+            'message' => 'Admin berhasil dihapus',
         ]);
     }
 }

@@ -14,19 +14,18 @@ class SatuanBarangAdminController extends Controller
      */
     public function index(Request $request)
     {
-        $search = $request->q ?? $request->search;
-        $perPage = $request->input('per_page', $request->input('limit', 10));
-        if ($perPage === 'all') {
-            $perPage = 1000;
+        $search = trim((string) ($request->q ?? $request->search ?? ''));
+        $rawPerPage = $request->input('per_page', $request->input('limit', 10));
+        $perPage = $rawPerPage === 'all' ? 200 : min(max((int) $rawPerPage ?: 10, 1), 200);
+
+        $query = BarangSatuan::select('id', 'nama', 'created_at', 'updated_at');
+
+        if ($search !== '') {
+            $escaped = addcslashes($search, '%_\\');
+            $query->where('nama', 'like', "%{$escaped}%");
         }
 
-        $query = BarangSatuan::query();
-
-        if ($search) {
-            $query->where('nama', 'like', "%{$search}%");
-        }
-
-        $data = $query->orderBy('nama')->paginate((int) $perPage);
+        $data = $query->orderBy('nama')->paginate($perPage);
 
         return SatuanBarangResource::collection($data);
     }
@@ -56,15 +55,13 @@ class SatuanBarangAdminController extends Controller
      */
     public function show($id)
     {
-    	$data = BarangSatuan::find($id);
-    	if (!$data) {
+    	$satuan = BarangSatuan::select('id', 'nama', 'created_at', 'updated_at')->find($id);
+    	if (!$satuan) {
     		return response()->json([
     			'success' => false,
     			'message' => 'Data tidak ditemukan.'
     		], 404);
     	}
-
-    	$satuan = BarangSatuan::findOrFail($id);
 
     	return new SatuanBarangResource($satuan);
     }

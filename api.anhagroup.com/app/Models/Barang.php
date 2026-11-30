@@ -138,10 +138,10 @@ class Barang extends Model
 
     static function data_barang($id)
     {
-        return Barang::join('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id')
-            ->join('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id')
-            ->join('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori')
-            ->join('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan')
+        return Barang::leftJoin('barangs_hrg_ritel', 'barangs_hrg_ritel.id_barang', '=', 'barangs.id')
+            ->leftJoin('barangs_hrg_grosir', 'barangs_hrg_grosir.id_barang', '=', 'barangs.id')
+            ->leftJoin('kategori_barangs', 'kategori_barangs.kode', '=', 'barangs.kode_kategori')
+            ->leftJoin('barangs_satuan', 'barangs_satuan.id', '=', 'barangs.satuan')
             ->select(
                 'barangs.id as id',
                 'barangs.nama_barang as nama_barang',

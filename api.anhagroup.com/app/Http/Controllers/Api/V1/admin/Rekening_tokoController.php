@@ -20,25 +20,24 @@ class Rekening_tokoController extends Controller
     public function index(Request $request)
     {
         try {
-            $limit = $request->query('limit', 10);
-            $keyword = $request->query('search');
+            $rawLimit = $request->query('limit', $request->query('per_page', 10));
+            $limit = $rawLimit === 'all' ? 100 : min(max((int) $rawLimit ?: 10, 1), 100);
+            $keyword = trim((string) $request->query('search', $request->query('q', '')));
 
-            $rekenings = Rekening_toko::orderBy('id', 'desc');
+            $rekenings = Rekening_toko::select('id', 'nama', 'nomor', 'type', 'foto', 'keterangan', 'status_active', 'created_at', 'updated_at')
+                ->orderBy('id', 'desc');
 
-            // search optional
-            if ($keyword) {
-                $rekenings
-                    ->where(
-                        'nama',
-                        'like',
-                        '%' . $keyword . '%'
-                    )
-                    ->orWhere('nomor', 'like', "%{$keyword}%")
-                    ->orWhere('type', 'like', "%{$keyword}%")
-                    ->orWhere('keterangan', 'like', "%{$keyword}%");
+            // search optional (dikelompokkan agar aman bila ditambah filter lain)
+            if ($keyword !== '') {
+                $escaped = addcslashes($keyword, '%_\\');
+                $rekenings->where(function ($q) use ($escaped) {
+                    $q->where('nama', 'like', '%' . $escaped . '%')
+                        ->orWhere('nomor', 'like', "%{$escaped}%")
+                        ->orWhere('type', 'like', "%{$escaped}%")
+                        ->orWhere('keterangan', 'like', "%{$escaped}%");
+                });
             }
 
-            // paginate dulu
             $rekenings = $rekenings->paginate($limit);
 
             return RekeningTokoResource::collection($rekenings);

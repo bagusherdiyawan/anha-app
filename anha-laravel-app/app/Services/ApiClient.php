@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use App\Exceptions\ApiException;
+use GuzzleHttp\Exception\TransferException;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Http\Client\Response;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Cache;
@@ -21,7 +23,20 @@ class ApiClient
             $url .= (str_contains($url, '?') ? '&' : '?').http_build_query($query);
         }
 
-        return $this->decode($this->guard(fn () => $this->baseRequest()->retry(3, 400, $this->retryOnConnectionError(), throw: false)->get($url)));
+        return $this->decode($this->guard(fn () => $this->baseRequest()
+            ->retry(3, fn (int $attempt) => $attempt * 300, $this->retryOnConnectionError(), throw: false)
+            ->get($url)));
+    }
+
+    /**
+     * Download aset (misal foto produk lama) dengan proteksi ConnectionException & retry
+     * yang sama seperti panggilan API biasa agar tidak memicu crash 500.
+     */
+    public function download(string $url, int $timeout = 20): Response
+    {
+        return $this->guard(fn () => $this->httpOptions(Http::connectTimeout(5)->timeout($timeout))
+            ->retry(3, fn (int $attempt) => $attempt * 300, $this->retryOnConnectionError(), throw: false)
+            ->get($url));
     }
 
     public function post(string $endpoint, array $payload = []): array
@@ -246,7 +261,7 @@ class ApiClient
      */
     public function cachedRows(string $endpoint, array $query = [], int $ttlSeconds = 300): array
     {
-        $key = $this->rowsCacheKey($endpoint);
+        $key = $this->rowsCacheKey($endpoint, $query);
 
         try {
             $hit = Cache::store('file')->get($key);
@@ -268,24 +283,40 @@ class ApiClient
     }
 
     /**
-     * Setiap penulisan yang berhasil membuang cache daftar dari endpoint yang sama,
-     * sehingga perubahan kategori/satuan langsung terlihat tanpa menunggu TTL.
+     * Setiap penulisan yang berhasil menaikkan versi cache daftar dari endpoint yang sama,
+     * sehingga seluruh variasi query langsung ter-invalidasi tanpa menunggu TTL.
      */
     private function afterWrite(string $endpoint, array $result): array
     {
         try {
-            Cache::store('file')->forget($this->rowsCacheKey($endpoint));
+            Cache::store('file')->put($this->rowsVersionKey($endpoint), (string) microtime(true), 86400);
         } catch (\Throwable) {
         }
 
         return $result;
     }
 
-    private function rowsCacheKey(string $endpoint): string
+    private function rowsVersionKey(string $endpoint): string
     {
         $base = explode('/', trim(parse_url($endpoint, PHP_URL_PATH) ?: $endpoint, '/'))[0];
 
-        return 'anha.rows.'.md5($base);
+        return 'anha.rows.ver.'.md5($base);
+    }
+
+    private function rowsCacheKey(string $endpoint, array $query = []): string
+    {
+        $base = explode('/', trim(parse_url($endpoint, PHP_URL_PATH) ?: $endpoint, '/'))[0];
+        $version = '';
+
+        try {
+            $version = (string) Cache::store('file')->get($this->rowsVersionKey($endpoint), 'v0');
+        } catch (\Throwable) {
+            $version = 'v0';
+        }
+
+        ksort($query);
+
+        return 'anha.rows.'.md5($base.'|'.$version.'|'.http_build_query($query));
     }
 
     /**
@@ -294,18 +325,28 @@ class ApiClient
      */
     private function retryOnConnectionError(): \Closure
     {
-        return fn (\Throwable $e) => $e instanceof ConnectionException;
+        return fn (\Throwable $e) => $e instanceof ConnectionException
+            || $e instanceof TransferException
+            || ($e instanceof RequestException && ($e->response === null || $e->response->status() === 0));
     }
 
     /**
-     * Ubah error jaringan (cURL 56 reset by peer, timeout, DNS) menjadi ApiException
+     * Ubah error jaringan (cURL 56 reset by peer, timeout, DNS, transfer error) menjadi ApiException
      * supaya ditangani controller sebagai pesan error, bukan halaman 500 mentah.
      */
     private function guard(\Closure $callback): Response
     {
         try {
             return $callback();
-        } catch (ConnectionException $e) {
+        } catch (ConnectionException|TransferException $e) {
+            report($e);
+
+            throw new ApiException('Koneksi ke server sedang terganggu. Silakan coba lagi beberapa saat.', 503);
+        } catch (RequestException $e) {
+            if ($e->response !== null && $e->response->status() > 0) {
+                return $e->response;
+            }
+
             report($e);
 
             throw new ApiException('Koneksi ke server sedang terganggu. Silakan coba lagi beberapa saat.', 503);
@@ -314,7 +355,11 @@ class ApiClient
 
     private function baseRequest(): PendingRequest
     {
-        $request = Http::timeout((int) config('anha.request_timeout', 30))->acceptJson();
+        $request = $this->httpOptions(
+            Http::connectTimeout(5)
+                ->timeout((int) config('anha.request_timeout', 30))
+                ->acceptJson()
+        );
 
         $token = session('api_token');
         if ($token) {
@@ -322,6 +367,27 @@ class ApiClient
         }
 
         return $request;
+    }
+
+    /**
+     * Paksa HTTP/1.1 dan koneksi baru (Connection: close) untuk mencegah
+     * "cURL error 56: Recv failure: Connection reset by peer" pada shared hosting / LiteSpeed / Cloudflare.
+     */
+    private function httpOptions(PendingRequest $request): PendingRequest
+    {
+        return $request
+            ->withHeaders([
+                'Connection' => 'close',
+                'Expect' => '',
+            ])
+            ->withOptions([
+                'version' => '1.1',
+                'curl' => [
+                    CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_1_1,
+                    CURLOPT_FRESH_CONNECT => true,
+                    CURLOPT_FORBID_REUSE => true,
+                ],
+            ]);
     }
 
     private function sendMultipart(string $endpoint, array $fields, array $files): Response

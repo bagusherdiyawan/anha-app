@@ -26,17 +26,18 @@ class AuthController extends Controller
     {
         $validated = $request->validate([
             'email' => ['required', 'string'],
-            'password' => ['nullable', 'string'],
+            'password' => ['required', 'string'],
             'redirect' => ['nullable', 'string'],
         ], [
             'email.required' => 'Email wajib diisi.',
+            'password.required' => 'Password wajib diisi.',
         ]);
 
         try {
-            $response = $api->postMultipart('/login', [
+            $response = $api->post('/login', [
                 'email' => trim($validated['email']),
                 'login_code' => trim($validated['email']),
-                'password' => $validated['password'] ?? '',
+                'password' => $validated['password'],
             ]);
         } catch (ApiException $exception) {
             return back()->withInput($request->only('email'))->withErrors([
@@ -70,8 +71,16 @@ class AuthController extends Controller
         return redirect()->to($this->safeRedirect($validated['redirect'] ?? null));
     }
 
-    public function logout(Request $request): RedirectResponse
+    public function logout(Request $request, ApiClient $api): RedirectResponse
     {
+        if ($request->session()->has('api_token')) {
+            try {
+                $api->post('/logout');
+            } catch (\Throwable) {
+                // Tetap lanjut hapus sesi lokal meski API gagal dihubungi
+            }
+        }
+
         $request->session()->forget(['api_token', 'token_type', 'auth_user']);
         $request->session()->invalidate();
         $request->session()->regenerateToken();
